@@ -1,0 +1,715 @@
+[
+  {
+    "name": "get_chart",
+    "title": "Get charts",
+    "description": "Describes what's open in FutureCharts. Call this first. Returns every chart in the current layout (index, symbol, timeframe, chart type, visible bar range, last price) with its indicators (uid, indicator id, name, inputs), which chart is active, the data source (live, replay or sample data), and the timeframe and chart type ids that set_chart accepts. Most other tools take `chart` (an index from here) and default to the active chart.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Get charts",
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "get_bars",
+    "title": "Get bars",
+    "description": "Bars of a chart as CSV, oldest first: time (ISO, in the chart's display time zone), open, high, low, close, volume, buy_volume, sell_volume, delta. Delta columns are empty where the feed has no trade data for that bar. The last row may be a bar that is still forming (marked in the header). Use `end` to page back through history.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chart": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Chart index from get_chart (default: the active chart)."
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 200,
+          "description": "How many bars."
+        },
+        "end": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Skip this many of the most recent bars (0 = up to the latest bar)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Get bars",
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "get_indicator_values",
+    "title": "Get indicator values",
+    "description": "An indicator's values on a chart as CSV (time plus one column per plot), oldest first, and its markers, labels and boxes in that range. Use the uid from get_chart. Useful to check what an indicator shows, or to compare a script with a built-in indicator.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "The indicator's uid from get_chart."
+        },
+        "chart": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Chart index (default: the active chart)."
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 50,
+          "description": "How many of the latest bars."
+        }
+      },
+      "required": [
+        "uid"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Get indicator values",
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "chart_snapshot",
+    "title": "Chart picture",
+    "description": "A PNG picture of a chart as it looks on screen (candles, indicators, drawings, legend). Use it to check how a script's plots, colors and shapes look.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chart": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Chart index (default: the active chart)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Chart picture",
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "chartscript_reference",
+    "title": "Chartscript reference",
+    "description": "The Chartscript language guide and its complete API (TypeScript declarations). Read this before writing or converting a script. Chartscript is FutureCharts' indicator language: TypeScript with Pine Script names, where series are whole arrays rather than per-bar values.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Chartscript reference",
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "run_script",
+    "title": "Run a script",
+    "description": "Compiles and runs Chartscript on a chart's bars without saving it or changing the chart. Returns errors with line numbers, or what the script declares (title, inputs, plots), how long it took, its log() output, the last `count` bars of every plot as CSV, and its markers, labels, boxes and lines. Run a script and check its values before saving it. Give exactly one of `source` or `script_id`.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "description": "Chartscript source to run."
+        },
+        "script_id": {
+          "type": "string",
+          "description": "A saved script to run (from list_scripts)."
+        },
+        "inputs": {
+          "type": "object",
+          "description": "Input values by input id (as declared by the script); missing inputs use their defaults.",
+          "additionalProperties": true
+        },
+        "chart": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Chart whose bars to run on (default: the active chart)."
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 500,
+          "default": 30,
+          "description": "How many of the latest bars of plot values to return."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Run a script",
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_scripts",
+    "title": "List scripts",
+    "description": "The user's saved Chartscript scripts: id, title, last change, and which charts they're on.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List scripts",
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "read_script",
+    "title": "Read a script",
+    "description": "The source of a saved Chartscript script.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "script_id": {
+          "type": "string",
+          "description": "The script's id from list_scripts."
+        }
+      },
+      "required": [
+        "script_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Read a script",
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "save_script",
+    "title": "Save a script",
+    "description": "Saves Chartscript to the user's scripts. With `script_id` of an existing script it replaces that script (the previous version stays in its history, and charts using it update); otherwise it makes a new script named from `name` and returns its id. The script is then run once on the active chart and any errors are returned. Saving doesn't put it on a chart: use add_indicator with id \"cs:<script_id>\".",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "description": "The full script."
+        },
+        "script_id": {
+          "type": "string",
+          "description": "An existing script to replace."
+        },
+        "name": {
+          "type": "string",
+          "description": "Name for a new script (becomes its file name)."
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Save a script",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_indicators",
+    "title": "List indicators",
+    "description": "Indicators that add_indicator accepts: built-in ones and the user's scripts (ids \"cs:<script_id>\"). Without `query` it lists ids, names and categories; with a query it lists the matches with their inputs (id, label, type, default, options).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Words to match against the id, name and category (e.g. \"vwap\", \"order flow\")."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List indicators",
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "add_indicator",
+    "title": "Add an indicator",
+    "description": "Adds an indicator to a chart and returns its uid. `id` is a built-in indicator id from list_indicators or \"cs:<script_id>\" for a saved script. The user can undo it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Indicator id, or \"cs:<script_id>\"."
+        },
+        "chart": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Chart index (default: the active chart)."
+        },
+        "inputs": {
+          "type": "object",
+          "description": "Input values by input id; missing inputs use the user's defaults.",
+          "additionalProperties": true
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Add an indicator",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "update_indicator",
+    "title": "Change an indicator's inputs",
+    "description": "Changes some inputs of an indicator on a chart (the others stay). The user can undo it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "The indicator's uid from get_chart."
+        },
+        "chart": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Chart index (default: the active chart)."
+        },
+        "inputs": {
+          "type": "object",
+          "description": "Input values by input id.",
+          "additionalProperties": true
+        }
+      },
+      "required": [
+        "uid",
+        "inputs"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Change an indicator's inputs",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "remove_indicator",
+    "title": "Remove an indicator",
+    "description": "Removes an indicator from a chart. The user can undo it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "The indicator's uid from get_chart."
+        },
+        "chart": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Chart index (default: the active chart)."
+        }
+      },
+      "required": [
+        "uid"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Remove an indicator",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "set_chart",
+    "title": "Change a chart",
+    "description": "Changes a chart's symbol, timeframe or chart type (give any of them). Symbols must be ones the current data source has (see search_symbols); timeframe and chart type ids are listed by get_chart. Charts linked to it may follow, as they do when the user changes it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chart": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Chart index (default: the active chart)."
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Symbol, e.g. \"MNQ\"."
+        },
+        "timeframe": {
+          "type": "string",
+          "description": "Timeframe id, e.g. \"2m\", \"1h\", \"1D\"; custom ones like \"90s\" or \"7m\" also work."
+        },
+        "chart_type": {
+          "type": "string",
+          "description": "Chart type id, e.g. \"candles\", \"footprint\"."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Change a chart",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "search_symbols",
+    "title": "Search symbols",
+    "description": "Symbols the current data source has, matching a query (symbol or description), most traded first.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Part of a symbol or its description (empty: the top ones)."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 20
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Search symbols",
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "create_alert",
+    "title": "Create an alert",
+    "description": "Creates an alert that FutureCharts checks on live data (sound, toast, Windows notification, a bell on the chart, and an entry in the Alerts log). Either conditions (joined with AND or OR) or a Chartscript script's alert() calls / alertcondition(). Values are checked on the live bar (frequency once, bar, minute) or when a bar closes (bar_close). Delta, buy/sell volume, largest trade and stacked imbalances need a data source with trades (live or replay).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Shown in the toast and the log (default: made from the conditions)."
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Default: the chart's symbol."
+        },
+        "timeframe": {
+          "type": "string",
+          "description": "Bars the conditions read (\"2m\", \"1s\", \"1h\"...). Default: the chart's."
+        },
+        "chart": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The chart whose symbol, timeframe and indicators are used (default: the active one)."
+        },
+        "join": {
+          "type": "string",
+          "enum": [
+            "and",
+            "or"
+          ],
+          "default": "and"
+        },
+        "conditions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "left": {
+                "description": "A data series (\"close\", \"open\", \"high\", \"low\", \"volume\", \"delta\", \"buy_volume\", \"sell_volume\", \"largest_trade\", \"stacked_buy\", \"stacked_sell\"), a number, or an indicator plot on a chart: {\"indicator_uid\": \"...\", \"plot\": \"...\"} (uids from get_chart, plot ids from get_indicator_values).",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "indicator_uid": {
+                        "type": "string"
+                      },
+                      "plot": {
+                        "type": "string"
+                      },
+                      "chart": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "required": [
+                      "indicator_uid",
+                      "plot"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "op": {
+                "type": "string",
+                "enum": [
+                  "cross",
+                  "cross_up",
+                  "cross_down",
+                  "greater",
+                  "less",
+                  "enter_channel",
+                  "exit_channel",
+                  "inside_channel",
+                  "outside_channel",
+                  "moving_up",
+                  "moving_down",
+                  "moving_up_pct",
+                  "moving_down_pct"
+                ]
+              },
+              "right": {
+                "description": "What left is compared with (cross / greater / less). A data series (\"close\", \"open\", \"high\", \"low\", \"volume\", \"delta\", \"buy_volume\", \"sell_volume\", \"largest_trade\", \"stacked_buy\", \"stacked_sell\"), a number, or an indicator plot on a chart: {\"indicator_uid\": \"...\", \"plot\": \"...\"} (uids from get_chart, plot ids from get_indicator_values).",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "indicator_uid": {
+                        "type": "string"
+                      },
+                      "plot": {
+                        "type": "string"
+                      },
+                      "chart": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "required": [
+                      "indicator_uid",
+                      "plot"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "lower": {
+                "description": "Channel ops: the lower bound.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "indicator_uid": {
+                        "type": "string"
+                      },
+                      "plot": {
+                        "type": "string"
+                      },
+                      "chart": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "required": [
+                      "indicator_uid",
+                      "plot"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "upper": {
+                "description": "Channel ops: the upper bound.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "indicator_uid": {
+                        "type": "string"
+                      },
+                      "plot": {
+                        "type": "string"
+                      },
+                      "chart": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "required": [
+                      "indicator_uid",
+                      "plot"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "amount": {
+                "type": "number",
+                "description": "Moving ops: by how much (price units, or % for the _pct ops)."
+              },
+              "bars": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Moving ops: within how many bars (default 1)."
+              },
+              "ratio": {
+                "type": "number",
+                "minimum": 1.01,
+                "description": "stacked_buy / stacked_sell: how much bigger one side must be (default 3 = 300%). Their value is the longest run of stacked imbalances in the bar."
+              }
+            },
+            "required": [
+              "left",
+              "op"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "maxItems": 10
+        },
+        "script_id": {
+          "type": "string",
+          "description": "Instead of conditions: follow this script (see list_scripts)."
+        },
+        "script_condition": {
+          "type": "string",
+          "description": "With script_id: an alertcondition() title. Omit to fire on any alert() call."
+        },
+        "frequency": {
+          "type": "string",
+          "enum": [
+            "once",
+            "bar",
+            "bar_close",
+            "minute"
+          ],
+          "default": "once",
+          "description": "once: fire the first time, then stop. bar: at most once per bar. bar_close: when a bar closes with the condition met. minute: at most once a minute."
+        },
+        "expires_at": {
+          "type": "string",
+          "description": "Stop after this time (ISO 8601). Default: never."
+        },
+        "hours": {
+          "type": "string",
+          "description": "Only fire in these hours: \"rth\" (9:30-16:00 New York, weekdays), or \"HH:MM-HH:MM\" in the app's display time zone (may run past midnight). Default: all hours."
+        },
+        "message": {
+          "type": "string",
+          "description": "Message template; variables: {name} {symbol} {timeframe} {price} {open} {high} {low} {close} {volume} {delta} {value} {level} {time} {condition}. Default: the conditions in words."
+        },
+        "sound": {
+          "type": "string",
+          "description": "chime, bell, pluck, ping, rise, alarm, or none (default chime)."
+        },
+        "notify": {
+          "type": "boolean",
+          "default": true,
+          "description": "Also show a Windows notification."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Create an alert",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_alerts",
+    "title": "List alerts",
+    "description": "The alerts: id, name, what they watch, whether they're on and being checked, and how often they fired. Optionally the most recent entries of the log (what fired, when, with the values that decided it).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "log": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 0,
+          "description": "How many recent log entries to include."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List alerts",
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "delete_alert",
+    "title": "Delete an alert",
+    "description": "Deletes an alert (ids from list_alerts). The person can undo it from the toast.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Delete an alert",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  }
+]

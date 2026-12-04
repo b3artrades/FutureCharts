@@ -1,0 +1,29 @@
+{
+  "name": "futurecharts",
+  "version": "1.35.4",
+  "private": true,
+  "type": "module",
+  "description": "Desktop charting platform for CME futures (Tauri + custom canvas chart engine)",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "build:preview": "tsc --noEmit && vite build --mode preview",
+    "typecheck": "tsc --noEmit",
+    "tauri": "tauri",
+    "app": "tauri dev",
+    "app:build": "tauri build",
+    "installer": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.12.6",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.8",
+    "vite-plugin-singlefile": "^2.3.4"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.12.5",
+    "@tauri-apps/plugin-dialog": "^2.8.4",
+    "monaco-editor": "^0.58.0",
+    "sucrase": "^3.35.1"
+  }
+}

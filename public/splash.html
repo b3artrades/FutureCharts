@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>FutureCharts</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: transparent;
+        overflow: hidden;
+        user-select: none;
+        -webkit-user-select: none;
+        cursor: default;
+        font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      }
+      .card {
+        box-sizing: border-box;
+        height: 100%;
+        border-radius: 14px;
+        background: radial-gradient(120% 140% at 20% 0%, #13203a 0%, #0b1020 55%, #070a14 100%);
+        border: 1px solid rgba(120, 140, 255, 0.18);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        padding: 22px 34px 18px;
+      }
+      img {
+        width: 100%;
+        max-width: 560px;
+        height: auto;
+        opacity: 0;
+        transform: scale(0.985);
+        animation: in 450ms ease-out 60ms forwards;
+      }
+      .bar {
+        width: 62%;
+        height: 3px;
+        border-radius: 3px;
+        background: rgba(255, 255, 255, 0.08);
+        overflow: hidden;
+        position: relative;
+      }
+      .bar::after {
+        content: "";
+        position: absolute;
+        inset: 0 auto 0 0;
+        width: 38%;
+        border-radius: 3px;
+        background: linear-gradient(90deg, #22e6f5, #2f6bff, #d61cff);
+        animation: slide 1.15s ease-in-out infinite;
+      }
+      .note {
+        font-size: 11px;
+        letter-spacing: 0.04em;
+        color: rgba(220, 228, 255, 0.55);
+      }
+      @keyframes in {
+        to {
+          opacity: 1;
+          transform: none;
+        }
+      }
+      @keyframes slide {
+        from {
+          transform: translateX(-100%);
+        }
+        to {
+          transform: translateX(265%);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <img src="splash-banner.png" alt="FutureCharts" draggable="false" />
+      <div class="bar"></div>
+      <div class="note">Starting…</div>
+    </div>
+  </body>
+</html>

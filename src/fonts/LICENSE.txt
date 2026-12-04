@@ -1,0 +1,4 @@
+The fonts in this folder are licensed under the SIL Open Font License, Version 1.1
+(https://openfontlicense.org): Inter, Rajdhani, Exo 2, Share Tech Mono, Quicksand,
+Barlow, Space Grotesk and IBM Plex Serif. Files taken from the Fontsource packages
+(latin subsets). Copyright belongs to each font's authors.
