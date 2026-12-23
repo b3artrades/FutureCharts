@@ -402,6 +402,8 @@ export interface Order {
   max: number;
   /** Price levels traded (ticks from min to max, inclusive). */
   levels: number;
+  /** Prints combined into this order. */
+  prints: number;
 }
 
 /** How prints are combined into aggressor orders. */
@@ -473,6 +475,7 @@ export function ordersIn(fp: Footprint, i: number, mode: CombineMode, gapMs: num
       min: mn * ts,
       max: mx * ts,
       levels: mx - mn + 1,
+      prints: k - start,
     });
   }
 }

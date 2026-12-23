@@ -5,8 +5,8 @@
 //! - `http`: the app's endpoint on 127.0.0.1 (token-protected).
 //! - `bridge`: `futurecharts --mcp`, the stdio program AI apps start; it forwards to the app.
 //!
-//! Tools run in the main window (where the charts and scripts live): a call becomes an
-//! "mcp-request" event, and the window answers with `mcp_reply`.
+//! Tools run in a chart window (where the charts and scripts live): a call becomes an
+//! "mcp-request" event to the chart window used last, and that window answers with `mcp_reply`.
 
 pub mod bridge;
 pub mod http;
@@ -131,8 +131,22 @@ struct Inner {
     server: Mutex<Option<(u16, watch::Sender<bool>)>>,
     /// The last AI app that connected (its clientInfo name).
     client: Mutex<String>,
-    /// The main window listens for calls (set by `mcp_ready`).
-    ready: std::sync::atomic::AtomicBool,
+    /// Chart windows listening for calls (labels, set by `mcp_ready`), oldest first.
+    ready: Mutex<Vec<String>>,
+    /// The chart window that had the focus last: calls go there.
+    focused: Mutex<Option<String>>,
+}
+
+impl Inner {
+    /// Where a call goes: the window used last if it listens, else the oldest that does.
+    fn target(&self) -> Option<String> {
+        let ready = self.ready.lock().unwrap();
+        let focused = self.focused.lock().unwrap();
+        match focused.as_ref() {
+            Some(f) if ready.contains(f) => Some(f.clone()),
+            _ => ready.first().cloned(),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -154,6 +168,20 @@ pub struct Status {
 }
 
 impl McpState {
+    /// A chart window got the focus: AI calls go to it from now on.
+    pub fn window_focused(&self, label: &str) {
+        *self.inner.focused.lock().unwrap() = Some(label.to_string());
+    }
+
+    /// A chart window closed: it no longer answers calls.
+    pub fn window_closed(&self, label: &str) {
+        self.inner.ready.lock().unwrap().retain(|l| l != label);
+        let mut f = self.inner.focused.lock().unwrap();
+        if f.as_deref() == Some(label) {
+            *f = None;
+        }
+    }
+
     /// At startup: turns AI connections back on if they were on when the app closed.
     pub fn autostart(&self, app: &tauri::AppHandle) {
         let Ok(dir) = app.path().app_data_dir() else { return };
@@ -234,23 +262,25 @@ impl McpState {
     }
 }
 
-/// Runs a tool in the main window and waits for its answer.
+/// Runs a tool in the chart window used last and waits for its answer.
 async fn forward(inner: &Inner, app: &tauri::AppHandle, name: String, args: Value) -> Result<Value, String> {
     // Right after launch the window may still be loading.
+    let mut target = inner.target();
     for _ in 0..150 {
-        if inner.ready.load(Ordering::Relaxed) {
+        if target.is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+        target = inner.target();
     }
-    if !inner.ready.load(Ordering::Relaxed) {
+    let Some(target) = target else {
         return Err("FutureCharts is still starting. Try again in a moment.".into());
-    }
+    };
     let id = inner.seq.fetch_add(1, Ordering::Relaxed) + 1;
     let (tx, rx) = oneshot::channel();
     inner.pending.lock().unwrap().insert(id, tx);
     let client = inner.client.lock().unwrap().clone();
-    if let Err(e) = app.emit_to("main", "mcp-request", json!({ "id": id, "name": name, "args": args, "client": client })) {
+    if let Err(e) = app.emit_to(target.as_str(), "mcp-request", json!({ "id": id, "name": name, "args": args, "client": client })) {
         inner.pending.lock().unwrap().remove(&id);
         return Err(format!("FutureCharts couldn't run the tool: {e}"));
     }
@@ -277,10 +307,13 @@ pub fn mcp_set_enabled(app: tauri::AppHandle, state: tauri::State<'_, McpState>,
     Ok(state.status(&app))
 }
 
-/// The main window is listening for "mcp-request" events.
+/// A chart window is listening for "mcp-request" events.
 #[tauri::command]
-pub fn mcp_ready(state: tauri::State<'_, McpState>) {
-    state.inner.ready.store(true, Ordering::Relaxed);
+pub fn mcp_ready(window: tauri::Window, state: tauri::State<'_, McpState>) {
+    let mut ready = state.inner.ready.lock().unwrap();
+    if !ready.iter().any(|l| l == window.label()) {
+        ready.push(window.label().to_string());
+    }
 }
 
 #[tauri::command]

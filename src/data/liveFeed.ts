@@ -289,7 +289,7 @@ export interface VenueInfo {
   /** Session calendar of its symbols (default crypto: around the clock). */
   session?: SessionProfile;
   /** Needs the user's key for this provider (Settings → Data sources). */
-  key?: "alpaca" | "massive" | "databento";
+  key?: "alpaca" | "massive" | "databento" | "rithmic" | "ironbeam";
 }
 
 export const VENUES: VenueInfo[] = [
@@ -362,6 +362,30 @@ export const VENUES: VenueInfo[] = [
     symbols: CME_SYMBOLS.map((s) => ({ ...s, kind: "futures" as const })),
     session: "cme",
     key: "databento",
+  },
+  {
+    id: "rithmic",
+    name: "Rithmic",
+    categories: ["Futures"],
+    timing: "realtime",
+    depth: "L2",
+    markets: { Futures: "CME futures" },
+    note: "CME futures (NQ, ES, CL, GC…) live through your broker's or prop firm's Rithmic login: trades and the order book by price level. One login at a time: R|Trader Pro or another app on the same user logs this one out",
+    symbols: CME_SYMBOLS.map((s) => ({ ...s, kind: "futures" as const })),
+    session: "cme",
+    key: "rithmic",
+  },
+  {
+    id: "ironbeam",
+    name: "Ironbeam",
+    categories: ["Futures"],
+    timing: "realtime",
+    depth: "L2",
+    markets: { Futures: "CME futures" },
+    note: "CME futures (NQ, ES, CL, GC…) live through your Ironbeam account and API key: trades with the aggressor's side and the order book by price level. History: about 5000 bars back, and past trades for footprints",
+    symbols: CME_SYMBOLS.map((s) => ({ ...s, kind: "futures" as const })),
+    session: "cme",
+    key: "ironbeam",
   },
   {
     id: "massive-futures",
@@ -1422,7 +1446,7 @@ export function fakeTransport(opts: { seed?: number; start?: number; tradesPerSe
           ? FAKE_KF.map((c): [string, string, number, number] => [c.symbol, c.base, c.price, c.tick])
           : venueId === "alpaca" || venueId === "massive"
             ? FAKE_STOCKS
-            : venueId === "databento" || venueId === "massive-futures"
+            : venueId === "databento" || venueId === "rithmic" || venueId === "ironbeam" || venueId === "massive-futures"
               ? FAKE_CME
               : FAKE_PRODUCTS.filter((p) => !p[0].includes(":"));
   const fake = (symbol: string) => products().find((p) => name(p[0]) === symbol);
@@ -1715,7 +1739,7 @@ export function fakeTransport(opts: { seed?: number; start?: number; tradesPerSe
           const tick = Math.max(1e-6, Math.min(1, 10 ** (Math.floor(Math.log10(price)) - 4)));
           return { symbol: name(symbol), base: coin.split(":").pop()!, quote: coin.includes(":") ? coin.split(":")[0] : "USDC", tick, price, volume_24h: 1e9 / (i + 1) };
         });
-      if (venue === "databento" || venue === "massive-futures") return FAKE_CME.map(([symbol, name, , tick]) => ({ symbol, base: symbol.replace(/[FGHJKMNQUVXZ]\d$/, ""), quote: "USD", tick, price: 0, volume_24h: 0, name, asset: "futures", contract_size: symbol.startsWith("M") ? 2 : 20, ...(venue === "massive-futures" ? { contract: "future" as const } : {}) }));
+      if (venue === "databento" || venue === "rithmic" || venue === "ironbeam" || venue === "massive-futures") return FAKE_CME.map(([symbol, name, , tick]) => ({ symbol, base: symbol.replace(/[FGHJKMNQUVXZ]\d$/, ""), quote: "USD", tick, price: 0, volume_24h: 0, name, asset: "futures", contract_size: symbol.startsWith("M") ? 2 : 20, ...(venue === "massive-futures" ? { contract: "future" as const } : {}) }));
       if (venue === "alpaca" || venue === "massive") return FAKE_STOCKS.map(([symbol, name]) => ({ symbol, base: symbol, quote: "USD", tick: 0.01, price: 0, volume_24h: 0, name, asset: "stocks" }));
       if (venue === "binance") return products().map(([symbol, , price, tick], i) => ({ symbol: name(symbol), base: symbol.split("-")[0], quote: symbol.endsWith("-USD") ? "USDT" : symbol.split("-")[1], tick, price, volume_24h: 2e9 / (i + 1) }));
       return products().map(([symbol, base, price, tick], i) => ({ symbol: name(symbol), base, quote: symbol.endsWith("-USD") ? "US Dollar" : symbol.split("-")[1], tick, price, volume_24h: 1e9 / (i + 1) }));

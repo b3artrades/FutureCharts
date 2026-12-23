@@ -15,7 +15,7 @@ pub mod mcp;
 pub mod replay;
 pub mod scripts;
 pub mod splash;
-pub mod window_state;
+pub mod windows;
 
 use serde::Serialize;
 use std::path::PathBuf;
@@ -36,12 +36,44 @@ fn core_info() -> CoreInfo {
     }
 }
 
+/// Per window (label): how many of its charts view each (venue, symbol).
+type ViewerCounts = std::collections::HashMap<String, std::collections::HashMap<(String, String), u32>>;
+
+/// Live symbols each chart window has open (label -> (venue, symbol) -> count), so a window
+/// that closes without unsubscribing still lets go of them.
+#[derive(Default)]
+struct LiveViewers(std::sync::Mutex<ViewerCounts>);
+
+impl LiveViewers {
+    fn add(&self, label: &str, venue: &str, symbol: &str) {
+        *self.0.lock().unwrap().entry(label.to_string()).or_default().entry((venue.to_string(), symbol.to_string())).or_default() += 1;
+    }
+
+    /// False when the window had no such viewer (nothing to unsubscribe).
+    fn remove(&self, label: &str, venue: &str, symbol: &str) -> bool {
+        let mut all = self.0.lock().unwrap();
+        let Some(w) = all.get_mut(label) else { return false };
+        let key = (venue.to_string(), symbol.to_string());
+        let Some(n) = w.get_mut(&key) else { return false };
+        *n -= 1;
+        if *n == 0 {
+            w.remove(&key);
+        }
+        true
+    }
+
+    fn take(&self, label: &str) -> Vec<((String, String), u32)> {
+        self.0.lock().unwrap().remove(label).map(|m| m.into_iter().collect()).unwrap_or_default()
+    }
+}
+
 /// Adds a viewer of a live symbol and returns its history, trades and book so far.
 /// `backfill_hours` of past trades load in the background (footprint history).
 #[tauri::command]
 /// Raw binary (see `Snapshot::encode`): a busy symbol's trades as JSON would stall the window.
-async fn live_subscribe(hub: tauri::State<'_, live::LiveHub>, venue: String, symbol: String, minutes: u32, backfill_hours: u32) -> Result<tauri::ipc::Response, String> {
+async fn live_subscribe(window: tauri::Window, hub: tauri::State<'_, live::LiveHub>, viewers: tauri::State<'_, LiveViewers>, venue: String, symbol: String, minutes: u32, backfill_hours: u32) -> Result<tauri::ipc::Response, String> {
     let snap = hub.subscribe(&venue, &symbol, minutes, backfill_hours).await?;
+    viewers.add(window.label(), &venue, &symbol);
     Ok(tauri::ipc::Response::new(snap.encode()))
 }
 
@@ -72,8 +104,10 @@ async fn live_products(hub: tauri::State<'_, live::LiveHub>, venue: String) -> R
 }
 
 #[tauri::command]
-fn live_unsubscribe(hub: tauri::State<'_, live::LiveHub>, venue: String, symbol: String) {
-    hub.unsubscribe(&venue, &symbol);
+fn live_unsubscribe(window: tauri::Window, hub: tauri::State<'_, live::LiveHub>, viewers: tauri::State<'_, LiveViewers>, venue: String, symbol: String) {
+    if viewers.remove(window.label(), &venue, &symbol) {
+        hub.unsubscribe(&venue, &symbol);
+    }
 }
 
 #[tauri::command]
@@ -268,17 +302,16 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(live::LiveHub::with_default_venues(data_keys_store.clone()))
         .manage(data_keys_store)
-        .manage(window_state::Saved::default())
-        .manage(window_state::StartMaximized::default())
+        .manage(windows::Windows::default())
+        .manage(LiveViewers::default())
         .manage(mcp::McpState::default())
         .manage(ai::AiState::default())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
-            // The main window starts hidden (tauri.conf.json): put it where it was. It's shown when
-            // its UI is ready; until then the splash screen shows the banner.
-            if let Some(win) = app.get_webview_window("main") {
-                window_state::restore(&win);
-            }
+            // The main window starts hidden (tauri.conf.json): put it where the first chart window
+            // was, and reopen the others. Each is shown when its UI is ready; until the main one
+            // is, the splash screen shows the banner.
+            windows::restore(app.handle());
             splash::open(app.handle());
             // AI connections (MCP) come back on if they were on.
             app.state::<mcp::McpState>().autostart(app.handle());
@@ -298,16 +331,28 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![core_info, replay_open, replay_load, save_file, live_subscribe, live_snapshot, live_past, live_candles, live_products, live_unsubscribe, live_status, live_record, scripts_list, script_read, script_write, script_remove, script_rename, script_history, script_read_version, scripts_folder, mcp::mcp_set_enabled, mcp::mcp_status, mcp::mcp_ready, mcp::mcp_reply, mcp::mcp_install, ai::ai_keys, ai::ai_set_key, ai::ai_models, ai::ai_stream, ai::ai_cancel, alert_notify, data_keys, data_set_keys, splash::app_ready])
-        // Pop-out chart windows get their data from the main window: closing it closes the app.
+        .invoke_handler(tauri::generate_handler![core_info, replay_open, replay_load, save_file, live_subscribe, live_snapshot, live_past, live_candles, live_products, live_unsubscribe, live_status, live_record, scripts_list, script_read, script_write, script_remove, script_rename, script_history, script_read_version, scripts_folder, mcp::mcp_set_enabled, mcp::mcp_status, mcp::mcp_ready, mcp::mcp_reply, mcp::mcp_install, ai::ai_keys, ai::ai_set_key, ai::ai_models, ai::ai_stream, ai::ai_cancel, alert_notify, data_keys, data_set_keys, splash::app_ready, windows::window_info, windows::window_open, windows::window_focus, windows::window_closing, windows::app_quit])
+        // Chart windows: remember where they are; the app quits with the last one.
         .on_window_event(|window, event| {
-            if window.label() != "main" {
+            if !windows::is_chart(window.label()) {
                 return;
             }
             match event {
-                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => window_state::track(window),
-                tauri::WindowEvent::CloseRequested { .. } => window_state::save(window),
-                tauri::WindowEvent::Destroyed => window.app_handle().exit(0),
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => windows::track(window),
+                tauri::WindowEvent::Focused(true) => window.app_handle().state::<mcp::McpState>().window_focused(window.label()),
+                tauri::WindowEvent::CloseRequested { .. } => windows::close_requested(window),
+                tauri::WindowEvent::Destroyed => {
+                    let app = window.app_handle();
+                    app.state::<mcp::McpState>().window_closed(window.label());
+                    // Live symbols it still had open.
+                    let hub = app.state::<live::LiveHub>();
+                    for ((venue, symbol), n) in app.state::<LiveViewers>().take(window.label()) {
+                        for _ in 0..n {
+                            hub.unsubscribe(&venue, &symbol);
+                        }
+                    }
+                    windows::destroyed(window);
+                }
                 _ => {}
             }
         })

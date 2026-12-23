@@ -1,9 +1,9 @@
 /**
  * Named layouts as tabs (above the charts). Each tab is a whole workspace:
  * layout, charts, indicators, sync settings. Click to switch, double-click to
- * rename, drag to reorder, right-click (or ▾) for Rename / Duplicate / Pop out
- * / Close. A popped-out tab lives in its own window; clicking it brings that
- * window to the front.
+ * rename, drag to reorder, right-click (or ▾) for Rename / Duplicate / Move to
+ * another window / Close. Every chart window has its own tabs: drag one out of the window
+ * for a new window, or onto another window's tabs to move it there.
  */
 import type { WorkspaceState } from "../workspace/workspace";
 import { motionOn } from "./motion";
@@ -12,10 +12,16 @@ export interface TabState {
   id: string;
   name: string;
   workspace: WorkspaceState;
-  /** Shown in its own window. */
+  /** v1 only (before windows had their own tabs): shown in a pop-out window. */
   popped?: boolean;
-  /** Last pop-out window position and size (CSS px). */
+  /** v1 only: the pop-out window's position and size (CSS px). */
   bounds?: { x: number; y: number; w: number; h: number };
+}
+
+/** Another window a tab can move to. */
+export interface TabTarget {
+  id: string;
+  title: string;
 }
 
 export interface TabHandlers {
@@ -24,9 +30,22 @@ export interface TabHandlers {
   onRename(id: string, name: string): void;
   onDuplicate(id: string): void;
   onClose(id: string): void;
-  onPopOut(id: string): void;
+  /** Moves a tab to another window (`to` = its id), or to a new window (null). */
+  onMoveToWindow(id: string, to: string | null): void;
   onMove(id: string, toIndex: number): void;
+  /** The other open windows. */
+  windows(): TabTarget[];
+  /** What a dragged tab carries (another window's tab bar gets it on a drop). */
+  dragData?(id: string): string;
+  /** A tab was dropped outside the window (screen coordinates). */
+  onDragOut?(id: string, screenX: number, screenY: number): void;
+  /** Another window's tab was dropped here, before tab `index`. False: not taken. */
+  onDropIn?(data: string, index: number): boolean;
 }
+
+/** A dragged tab's data type (so other windows' tab bars know it). */
+const TAB_MIME = "application/x-futurecharts-tab";
+const foreignDrag = (e: DragEvent) => !!e.dataTransfer?.types.includes(TAB_MIME);
 
 export const newTabId = () => `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
@@ -44,6 +63,17 @@ export class LayoutTabs {
     this.root.className = "layout-tabs";
     this.ink.className = "ltab-ink";
     new ResizeObserver(() => this.placeInk(false)).observe(this.root);
+    // Another window's tab dropped past the last tab: it goes at the end.
+    this.root.addEventListener("dragover", (e) => {
+      if (this.dragId || !foreignDrag(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+    });
+    this.root.addEventListener("drop", (e) => {
+      if (this.dragId || !foreignDrag(e) || (e.target as HTMLElement).closest(".ltab")) return;
+      e.preventDefault();
+      this.h.onDropIn?.(e.dataTransfer!.getData(TAB_MIME), this.tabs.length);
+    });
   }
 
   /** Under the active tab; `slide`: from where it was. */
@@ -104,11 +134,11 @@ export class LayoutTabs {
     this.root.innerHTML = "";
     for (const t of this.tabs) {
       const b = document.createElement("div");
-      b.className = `ltab${t.id === this.active && !t.popped ? " active" : ""}${t.popped ? " popped" : ""}`;
+      b.className = `ltab${t.id === this.active ? " active" : ""}`;
       b.dataset.id = t.id;
       b.draggable = true;
-      b.title = t.popped ? `${t.name}: open in its own window (click to bring it to the front)` : `${t.name}: double-click to rename, right-click for more`;
-      b.innerHTML = `${t.popped ? `<span class="ltab-pop">⧉</span>` : ""}<span class="ltab-name"></span><button class="ltab-more" title="Tab menu">▾</button>`;
+      b.title = `${t.name}: double-click to rename, right-click for more`;
+      b.innerHTML = `<span class="ltab-name"></span><button class="ltab-more" title="Tab menu">▾</button>`;
       b.querySelector(".ltab-name")!.textContent = t.name;
       b.addEventListener("click", (e) => {
         if ((e.target as HTMLElement).closest(".ltab-more")) {
@@ -119,7 +149,7 @@ export class LayoutTabs {
         this.h.onSwitch(t.id);
       });
       b.addEventListener("dblclick", (e) => {
-        if ((e.target as HTMLElement).closest(".ltab-more") || t.popped) return;
+        if ((e.target as HTMLElement).closest(".ltab-more")) return;
         this.rename(t.id);
       });
       b.addEventListener("contextmenu", (e) => {
@@ -129,15 +159,23 @@ export class LayoutTabs {
       b.addEventListener("dragstart", (e) => {
         this.dragId = t.id;
         e.dataTransfer?.setData("text/plain", t.id);
+        if (this.h.dragData) e.dataTransfer?.setData(TAB_MIME, this.h.dragData(t.id));
+        if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
         b.classList.add("dragging");
       });
-      b.addEventListener("dragend", () => {
+      b.addEventListener("dragend", (e) => {
         this.dragId = null;
         this.render();
+        // Dropped outside the window (not on anything that took it): a window of its own.
+        const out = e.clientX < 0 || e.clientY < 0 || e.clientX > window.innerWidth || e.clientY > window.innerHeight;
+        const known = e.screenX !== 0 || e.screenY !== 0;
+        if (e.dataTransfer?.dropEffect === "none" && out && known) this.h.onDragOut?.(t.id, e.screenX, e.screenY);
       });
       b.addEventListener("dragover", (e) => {
-        if (!this.dragId || this.dragId === t.id) return;
+        const foreign = !this.dragId && foreignDrag(e);
+        if (!foreign && (!this.dragId || this.dragId === t.id)) return;
         e.preventDefault();
+        if (foreign && e.dataTransfer) e.dataTransfer.dropEffect = "move";
         const r = b.getBoundingClientRect();
         b.classList.toggle("drop-before", e.clientX < r.left + r.width / 2);
         b.classList.toggle("drop-after", e.clientX >= r.left + r.width / 2);
@@ -146,9 +184,14 @@ export class LayoutTabs {
       b.addEventListener("drop", (e) => {
         e.preventDefault();
         const id = this.dragId;
-        if (!id || id === t.id) return;
         const r = b.getBoundingClientRect();
         const after = e.clientX >= r.left + r.width / 2;
+        if (!id && foreignDrag(e)) {
+          b.classList.remove("drop-before", "drop-after");
+          this.h.onDropIn?.(e.dataTransfer!.getData(TAB_MIME), this.tabs.indexOf(t) + (after ? 1 : 0));
+          return;
+        }
+        if (!id || id === t.id) return;
         const order = this.tabs.filter((x) => x.id !== id);
         const at = order.findIndex((x) => x.id === t.id) + (after ? 1 : 0);
         this.h.onMove(id, at);
@@ -177,6 +220,7 @@ export class LayoutTabs {
       const b = document.createElement("button");
       b.className = "link-item";
       b.textContent = label;
+      b.title = label;
       b.disabled = disabled;
       b.addEventListener("click", () => {
         m.remove();
@@ -185,9 +229,14 @@ export class LayoutTabs {
       });
       m.append(b);
     };
-    item("Rename", () => this.rename(t.id), !!t.popped);
+    const sep = () => m.append(Object.assign(document.createElement("div"), { className: "menu-sep" }));
+    item("Rename", () => this.rename(t.id));
     item("Duplicate", () => this.h.onDuplicate(t.id));
-    item(t.popped ? "Bring window to front" : "Pop out to a new window", () => this.h.onPopOut(t.id));
+    sep();
+    // A window's only tab can go to another window (this one then closes), not to a new one.
+    item("Move to new window", () => this.h.onMoveToWindow(t.id, null), this.tabs.length < 2);
+    for (const w of this.h.windows()) item(`Move to “${w.title}”`, () => this.h.onMoveToWindow(t.id, w.id));
+    sep();
     item("Close", () => this.h.onClose(t.id), this.tabs.length < 2);
     const r = anchor.getBoundingClientRect();
     m.style.left = `${r.left}px`;

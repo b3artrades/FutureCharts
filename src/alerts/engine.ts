@@ -107,6 +107,11 @@ export class AlertEngine {
   private readonly reported = new Map<string, number>();
   private readonly rows = new Rows();
   private timer: ReturnType<typeof setInterval> | null = null;
+  /**
+   * Checking rules. Only one window checks (the primary); the others edit and show the same
+   * rules (saved in localStorage) and show the checking window's statuses (`setStatuses`).
+   */
+  private running = false;
 
   constructor(private readonly host: EngineHost) {
     const d = loadAlerts();
@@ -114,8 +119,13 @@ export class AlertEngine {
     this.log = d.log;
   }
 
+  get checking(): boolean {
+    return this.running;
+  }
+
   /** Starts checking (after the data source is ready). */
   start(): void {
+    this.running = true;
     this.sync();
     this.timer ??= setInterval(() => this.everySecond(), 1000);
     keepAwake();
@@ -133,6 +143,45 @@ export class AlertEngine {
 
   private changed(): void {
     saveAlerts({ rules: this.rules, log: this.log });
+    for (const fn of this.changeListeners) fn();
+  }
+
+  /**
+   * Another window changed the saved rules or log: take them, keeping the checks of rules
+   * that didn't change.
+   */
+  reload(): void {
+    const d = loadAlerts();
+    const before = new Map(this.rules.map((r) => [r.id, JSON.stringify(r)]));
+    for (const r of d.rules) {
+      if (before.get(r.id) === JSON.stringify(r)) continue;
+      this.runtime.delete(r.id);
+      this.statuses.delete(r.id);
+      this.reported.delete(r.id);
+    }
+    const now = new Set(d.rules.map((r) => r.id));
+    for (const id of before.keys())
+      if (!now.has(id)) {
+        this.runtime.delete(id);
+        this.statuses.delete(id);
+        this.reported.delete(id);
+      }
+    this.rules = d.rules;
+    this.log = d.log;
+    this.sync();
+  }
+
+  /** Every rule's status (the checking window sends them to the others). */
+  statusSnapshot(): Record<string, RuleStatus> {
+    return Object.fromEntries(this.statuses);
+  }
+
+  /** Statuses from the window that checks (this one doesn't). */
+  setStatuses(all: Record<string, RuleStatus>): void {
+    if (this.running) return;
+    if (JSON.stringify(Object.fromEntries(this.statuses)) === JSON.stringify(all)) return;
+    this.statuses.clear();
+    for (const [k, v] of Object.entries(all)) this.statuses.set(k, v);
     for (const fn of this.changeListeners) fn();
   }
 
@@ -202,6 +251,11 @@ export class AlertEngine {
 
   /** Opens watches the enabled rules need, closes the rest, and sets up their indicators. */
   private sync(): void {
+    // Not the checking window: only show the change.
+    if (!this.running) {
+      for (const fn of this.changeListeners) fn();
+      return;
+    }
     const need = new Map<string, AlertRule[]>();
     for (const r of this.rules) {
       if (!r.enabled) {

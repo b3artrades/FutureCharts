@@ -1,4 +1,4 @@
-//! Data source credentials (Alpaca, Massive, Databento): kept in the app's data folder
+//! Data source credentials (Alpaca, Massive, Databento, Rithmic, Ironbeam): kept in the app's data folder
 //! (`data-keys.json`, readable only by the user on Unix), never sent to the window in full.
 //! Venues read them when they connect, so a changed key takes effect on the next connection.
 
@@ -14,6 +14,8 @@ pub const FIELDS: &[(&str, &[(&str, bool)])] = &[
     ("alpaca", &[("key_id", true), ("secret", true), ("feed", false)]),
     ("massive", &[("key", true), ("timing", false)]),
     ("databento", &[("key", true), ("depth", false)]),
+    ("rithmic", &[("user", false), ("password", true), ("system", false), ("gateway", false), ("app", false), ("depth", false)]),
+    ("ironbeam", &[("user", false), ("apikey", true), ("password", true), ("env", false), ("depth", false)]),
 ];
 
 fn known(provider: &str, field: &str) -> Option<bool> {

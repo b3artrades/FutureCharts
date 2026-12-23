@@ -4,6 +4,7 @@ import { BOOK_DEFS } from "./defs/book";
 import { cvdHeatmapDef } from "./defs/cvdHeatmap";
 import { MARKET_PROFILE_DEFS } from "./defs/marketProfile";
 import { FOOTPRINT_DEFS } from "./defs/footprint";
+import { largeDeltaBubblesDef } from "./defs/largeDeltaBubbles";
 import { LEVELS } from "./defs/levels";
 import { MOMENTUM } from "./defs/momentum";
 import { MOVING_AVERAGES } from "./defs/movingAverages";
@@ -21,7 +22,7 @@ import type { IndicatorDef } from "./types";
 import { scripts } from "../chartscript/scripts";
 
 // Every indicator with a length setting also gets Enhancements (signal line, adaptive length).
-export const INDICATORS: IndicatorDef[] = [...MOVING_AVERAGES, ...TREND, ...MOMENTUM, ...VOLATILITY, ...VOLUME, ...PROFILES, ...ORDER_FLOW, ...FOOTPRINT_DEFS, cvdHeatmapDef, ...BOOK_DEFS, ...MARKET_PROFILE_DEFS, ...LEVELS, ...STATS, ...STRUCTURE, ...PATTERN_DEFS, ...MTF, ...COMMUNITY, ...B3AR_DEFS].map(enhance);
+export const INDICATORS: IndicatorDef[] = [...MOVING_AVERAGES, ...TREND, ...MOMENTUM, ...VOLATILITY, ...VOLUME, ...PROFILES, ...ORDER_FLOW, ...FOOTPRINT_DEFS, largeDeltaBubblesDef, cvdHeatmapDef, ...BOOK_DEFS, ...MARKET_PROFILE_DEFS, ...LEVELS, ...STATS, ...STRUCTURE, ...PATTERN_DEFS, ...MTF, ...COMMUNITY, ...B3AR_DEFS].map(enhance);
 
 export const CATEGORIES = [...new Set(INDICATORS.map((d) => d.category))];
 

@@ -49,7 +49,7 @@ pub fn open<R: Runtime>(app: &AppHandle<R>) {
 pub fn reveal<R: Runtime>(app: &AppHandle<R>) {
     let Some(s) = app.try_state::<Splash>() else {
         if let Some(main) = app.get_webview_window("main") {
-            crate::window_state::show(&main);
+            crate::windows::show(&main);
         }
         return;
     };
@@ -57,7 +57,7 @@ pub fn reveal<R: Runtime>(app: &AppHandle<R>) {
         return;
     }
     if let Some(main) = app.get_webview_window("main") {
-        crate::window_state::show(&main);
+        crate::windows::show(&main);
     }
     let app = app.clone();
     std::thread::spawn(move || {
@@ -71,10 +71,15 @@ pub fn reveal<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
-/// The main window's UI has started: show it, keeping the splash up for at least `MIN_SHOWN`.
+/// A chart window's UI has started: show it. The main window keeps the splash up for at least
+/// `MIN_SHOWN` first.
 #[tauri::command]
 pub async fn app_ready(app: AppHandle, window: tauri::WebviewWindow) {
+    // Other chart windows show at once (the splash is only for launching the app).
     if window.label() != "main" {
+        if crate::windows::is_chart(window.label()) {
+            crate::windows::show(&window);
+        }
         return;
     }
     if let Some(s) = app.try_state::<Splash>() {

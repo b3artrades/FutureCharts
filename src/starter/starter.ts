@@ -31,7 +31,10 @@ function entries(): [string, string][] {
  */
 function firstRun(): boolean {
   try {
-    return localStorage.getItem(STATE_KEY) === null && localStorage.getItem(`${PREFIX}v0`) === null;
+    if (localStorage.getItem(STATE_KEY) !== null || localStorage.getItem(`${PREFIX}v0`) !== null) return false;
+    // Layouts saved per window (v2).
+    for (let i = 0; i < localStorage.length; i++) if (localStorage.key(i)?.startsWith(`${PREFIX}v2:win:`)) return false;
+    return localStorage.getItem(`${PREFIX}v2:migrated`) === null;
   } catch {
     return false;
   }

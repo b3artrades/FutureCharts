@@ -32,11 +32,13 @@ pub mod coinbase;
 pub mod conn;
 pub mod databento;
 pub mod hyperliquid;
+pub mod ironbeam;
 pub mod kraken;
 pub mod keys;
 pub mod kraken_futures;
 pub mod massive;
 pub mod recorder;
+pub mod rithmic;
 pub mod types;
 
 use bars::{BarAggregator, Session};
@@ -657,7 +659,9 @@ impl LiveHub {
             Arc::new(alpaca::Alpaca::new(keys.clone())),
             Arc::new(massive::Massive::new(keys.clone(), massive::Market::Stocks)),
             Arc::new(massive::Massive::new(keys.clone(), massive::Market::Futures)),
-            Arc::new(databento::Databento::new(keys)),
+            Arc::new(databento::Databento::new(keys.clone())),
+            Arc::new(rithmic::Rithmic::new(keys.clone())),
+            Arc::new(ironbeam::Ironbeam::new(keys)),
         ])
     }
 

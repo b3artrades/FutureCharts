@@ -24,9 +24,9 @@ export function collectSettings(): BackupFile {
   return { format: FORMAT, version: 1, exported: new Date().toISOString(), data };
 }
 
-/** `flush` writes pending changes first (the main window's state is saved on a timer). */
-export async function exportSettings(flush: () => void): Promise<void> {
-  flush();
+/** `flush` writes pending changes first (every window's tabs are saved on a timer). */
+export async function exportSettings(flush: () => void | Promise<void>): Promise<void> {
+  await flush();
   const file = collectSettings();
   const day = new Date().toISOString().slice(0, 10);
   const saved = await saveFile(`futurecharts-settings-${day}.json`, JSON.stringify(file, null, 1), "FutureCharts settings", "json");
@@ -53,7 +53,7 @@ export function parseBackup(text: string): Record<string, string> {
  * Replaces the saved settings with the file's and reloads. `beforeReload`
  * stops the app from saving its current state over the imported one.
  */
-export async function importSettings(file: File, beforeReload: () => void): Promise<void> {
+export async function importSettings(file: File, beforeReload: () => void, adapt: (data: Record<string, string>) => Record<string, string> = (d) => d): Promise<void> {
   let data: Record<string, string>;
   try {
     data = parseBackup(await file.text());
@@ -64,6 +64,7 @@ export async function importSettings(file: File, beforeReload: () => void): Prom
   const n = Object.keys(data).length;
   if (!confirm(`Import ${n} saved settings from "${file.name}"?\n\nYour current layouts, drawings and settings are replaced, and the app reloads.`)) return;
   beforeReload();
+  data = adapt(data);
   const old: string[] = [];
   for (let i = 0; i < localStorage.length; i++) {
     const k = localStorage.key(i);

@@ -38,7 +38,8 @@ interface AiEvent {
 }
 
 class TauriTransport implements Transport {
-  private seq = 0;
+  /** Request ids: random start, so two windows' requests never share one in the core. */
+  private seq = Math.floor(Math.random() * 2 ** 40);
   private readonly open = new Map<number, StreamHandlers>();
   private listening: Promise<void> | null = null;
 

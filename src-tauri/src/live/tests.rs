@@ -1522,3 +1522,221 @@ async fn coinbase_backfill_end_to_end() {
     assert_eq!(backfill_state(&hub2).2 as u64, N, "the hour from disk plus the live trade");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The Rithmic venue against a local fake R|Protocol server: logs in to the ticker and
+/// history plants, finds the front month, subscribes, and turns its pushes into a book and trades.
+#[cfg(has_rithmic)]
+#[tokio::test]
+async fn rithmic_front_month_book_and_trades() {
+    use super::keys::DataKeys;
+    use super::rithmic::Rithmic;
+    use ::rithmic::prost::Message as _;
+    use ::rithmic::proto::{Envelope, Template};
+    use ::rithmic::rti;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (got_tx, mut got_rx) = mpsc::unbounded_channel::<(i32, Vec<u8>)>();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let got = got_tx.clone();
+            tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let send = |m: Vec<u8>| Message::binary(m);
+                while let Some(Ok(m)) = ws.next().await {
+                    let Message::Binary(b) = m else { continue };
+                    let env = Envelope::decode(&b[..]).unwrap();
+                    let _ = got.send((env.template_id, b.to_vec()));
+                    let user_msg = env.user_msg.clone();
+                    let ok = vec!["0".to_string()];
+                    let reply: Vec<Vec<u8>> = match env.template_id {
+                        10 => vec![rti::ResponseLogin { user_msg, rp_code: ok, heartbeat_interval: Some(60.0), ..rti::ResponseLogin::new() }.encode_to_vec()],
+                        113 => vec![rti::ResponseFrontMonthContract { user_msg, rp_code: ok, symbol: Some("NQ".into()), trading_symbol: Some("NQH7".into()), trading_exchange: Some("CME".into()), ..rti::ResponseFrontMonthContract::new() }.encode_to_vec()],
+                        202 => vec![rti::ResponseTimeBarReplay { user_msg, rp_code: vec!["7".into(), "no data".into()], ..rti::ResponseTimeBarReplay::new() }.encode_to_vec()],
+                        206 => vec![rti::ResponseTickBarReplay { user_msg, rp_code: vec!["7".into(), "no data".into()], ..rti::ResponseTickBarReplay::new() }.encode_to_vec()],
+                        100 => {
+                            let book = rti::OrderBook { symbol: Some("NQH7".into()), exchange: Some("CME".into()), update_type: Some(7), bid_price: vec![21000.0, 20999.75], bid_size_64: vec![5, 2], ask_price: vec![21000.25], ask_size_64: vec![4], ..rti::OrderBook::new() };
+                            let trade = rti::LastTrade { symbol: Some("NQH7".into()), exchange: Some("CME".into()), presence_bits: Some(1), trade_price: Some(21000.25), trade_size_64: Some(1), aggressor: Some(1), source_ssboe: Some(1_764_689_401), source_usecs: Some(0), ..rti::LastTrade::new() };
+                            let snapshot = rti::LastTrade { is_snapshot: Some(true), ..trade.clone() };
+                            vec![rti::ResponseMarketDataUpdate { user_msg, rp_code: ok, ..rti::ResponseMarketDataUpdate::new() }.encode_to_vec(), book.encode_to_vec(), snapshot.encode_to_vec(), trade.encode_to_vec()]
+                        }
+                        _ => vec![],
+                    };
+                    for r in reply {
+                        if ws.send(send(r)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let keys = DataKeys::with(&[("rithmic", "user", "u"), ("rithmic", "password", "p"), ("rithmic", "system", "Rithmic Test"), ("rithmic", "gateway", &format!("ws://{addr}"))]);
+    let hub = LiveHub::new(vec![Arc::new(Rithmic::new(keys))]);
+    let _snap = hub.subscribe("rithmic", "NQ", 60, 0).await.unwrap();
+    until(&hub, "live", |h| h.status().iter().any(|s| s.state == ConnState::Live)).await;
+    until(&hub, "a trade", |h| h.slots.lock().unwrap()["rithmic"].syms["NQ"].trades.len() == 1).await;
+    until(&hub, "the book", |h| h.slots.lock().unwrap()["rithmic"].syms["NQ"].book.best_ask().is_some()).await;
+    {
+        let slots = hub.slots.lock().unwrap();
+        let s = &slots["rithmic"].syms["NQ"];
+        let t = s.trades[0];
+        assert_eq!((fixed_to_f64(t.px), t.qty, t.side, t.ts_ns), (21000.25, 1.0, Some(Side::Buy), 1_764_689_401_000_000_000));
+        assert_eq!(s.book.best_bid().map(|(p, q)| (fixed_to_f64(p), q)), Some((21000.0, 5.0)));
+        assert_eq!(s.book.best_ask().map(|(p, q)| (fixed_to_f64(p), q)), Some((21000.25, 4.0)));
+    }
+    // The ticker plant logged in, found the front month and subscribed to its trades and book.
+    let mut seen = Vec::new();
+    while let Ok((id, body)) = got_rx.try_recv() {
+        if id == 100 {
+            let rq = rti::RequestMarketDataUpdate::decode(&body[..]).unwrap();
+            assert_eq!((rq.symbol(), rq.exchange(), rq.update_bits()), ("NQH7", "CME", 1 | 4));
+        }
+        if id == 10 {
+            let rq = rti::RequestLogin::decode(&body[..]).unwrap();
+            assert_eq!((rq.user(), rq.system_name(), rq.app_name()), ("u", "Rithmic Test", "FutureCharts"));
+        }
+        seen.push(id);
+    }
+    for id in [10, 113, 100] {
+        assert!(seen.contains(&id), "{seen:?}");
+    }
+}
+
+/// A local stand-in for Ironbeam's REST API: answers by (method, path) and logs each request's
+/// method, path, `Authorization` header and body.
+async fn ironbeam_rest(reply: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> (String, Arc<Mutex<Vec<[String; 4]>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let reply = Arc::new(reply);
+    let log = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else { return };
+            let (reply, log) = (reply.clone(), log.clone());
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                    match tcp.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let header = |name: &str| head.lines().find_map(|l| l.to_ascii_lowercase().starts_with(name).then(|| l[name.len()..].trim().to_string())).unwrap_or_default();
+                let len: usize = header("content-length:").parse().unwrap_or(0);
+                while buf.len() < head_end + len {
+                    match tcp.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+                let mut words = head.split_whitespace();
+                let (method, path) = (words.next().unwrap_or("").to_string(), words.next().unwrap_or("").to_string());
+                log.lock().unwrap().push([method.clone(), path.clone(), header("authorization:"), body]);
+                let (status, body) = reply(&method, &path);
+                let resp = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = tcp.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), seen)
+}
+
+#[tokio::test]
+async fn ironbeam_logs_in_resolves_the_front_month_and_streams() {
+    use super::ironbeam::Ironbeam;
+    use super::keys::DataKeys;
+    // The stream: every connection gets a time bar (for the history load) and, once the
+    // subscription has had time to happen, a ping, trades and the book.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let (uri_tx, mut uri_rx) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else { return };
+            let uri_tx = uri_tx.clone();
+            tokio::spawn(async move {
+                let cb = |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
+                    let _ = uri_tx.send(req.uri().to_string());
+                    Ok(resp)
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(tcp, cb).await else { return };
+                let _ = ws.send(Message::text(r#"{"ti":[{"t":1764689400000,"o":21000,"h":21001,"l":20999.5,"c":21000.75,"v":120,"tc":40,"i":"TimeBars_1"}]}"#)).await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let _ = ws.send(Message::text(r#"{"p":{"ping":"ping"}}"#)).await;
+                let _ = ws.send(Message::text(r#"{"tr":[{"s":"XCME:NQ.H27","p":21000.25,"sz":2,"st":1764689401000,"as":1,"tid":7},{"s":"XCME:NQ.H27","p":21000,"sz":1,"st":1764689401200,"as":2,"tid":8}]}"#)).await;
+                let _ = ws.send(Message::text(r#"{"d":[{"s":"XCME:NQ.H27","b":[{"l":0,"p":21000,"sz":11},{"l":1,"p":20999.75,"sz":6}],"a":[{"l":0,"p":21000.25,"sz":4}]}]}"#)).await;
+                while let Some(Ok(_)) = ws.next().await {}
+            });
+        }
+    });
+    let ok = || (200, r#"{"status":"OK","message":"OK"}"#.to_string());
+    let (http, seen) = ironbeam_rest(move |method, path| match (method, path) {
+        ("POST", "/auth") => (200, r#"{"token":"TOK+1","status":"OK","message":"OK"}"#.into()),
+        ("GET", "/stream/create") => (200, r#"{"streamId":"s-1","status":"OK"}"#.into()),
+        ("GET", "/info/symbol/search/futures/XCME/NQ") => (200, r#"{"symbols":[{"symbol":"XCME:NQ.M27","maturityMonth":"JUN","maturityYear":2027},{"symbol":"XCME:NQ.H27","maturityMonth":"MAR","maturityYear":2027}],"status":"OK"}"#.into()),
+        ("GET", p) if p.starts_with("/market/quotes?") => (200, r#"{"Quotes":[{"s":"XCME:NQ.H27","tv":250000},{"s":"XCME:NQ.M27","tv":900}],"status":"OK"}"#.into()),
+        ("GET", p) if p.starts_with("/info/security/definitions?") => (200, r#"{"securityDefinitions":[{"exchSym":"XCME:NQ.H27","minPriceIncrement":0.25}],"status":"OK"}"#.into()),
+        ("GET", p) if p.starts_with("/market/trades/subscribe/s-1?") || p.starts_with("/market/depths/subscribe/s-1?") => ok(),
+        ("POST", "/indicator/s-1/timeBars/subscribe") => (200, r#"{"indicatorId":"TimeBars_1","valueNames":[],"valueTypes":[],"status":"OK"}"#.into()),
+        ("DELETE", _) | ("POST", "/logout") => ok(),
+        _ => (404, r#"{"status":"ERROR","message":"not here"}"#.into()),
+    })
+    .await;
+    let mut venue = Ironbeam::new(DataKeys::with(&[("ironbeam", "user", "u1"), ("ironbeam", "apikey", "KEY1")]));
+    venue.base = Some(http);
+    venue.ws_base = Some(format!("ws://{ws_addr}"));
+    let hub = LiveHub::new(vec![Arc::new(venue)]);
+    let snap = hub.subscribe("ironbeam", "NQ", 60, 0).await.unwrap();
+    assert!(snap.history_error.is_none(), "{:?}", snap.history_error);
+    assert_eq!(snap.minute_candles, 1);
+    until(&hub, "two trades and the book", |h| {
+        let slots = h.slots.lock().unwrap();
+        let s = &slots["ironbeam"].syms["NQ"];
+        s.trades.len() == 2 && s.book.best_bid().is_some()
+    })
+    .await;
+    {
+        let slots = hub.slots.lock().unwrap();
+        let s = &slots["ironbeam"].syms["NQ"];
+        assert_eq!(s.trades.iter().map(|t| (fixed_to_f64(t.px), t.qty, t.side)).collect::<Vec<_>>(), vec![(21000.25, 2.0, Some(Side::Buy)), (21000.0, 1.0, Some(Side::Sell))]);
+        assert_eq!(s.book.best_bid().map(|(p, q)| (fixed_to_f64(p), q)), Some((21000.0, 11.0)));
+        assert_eq!(s.book.best_ask().map(|(p, q)| (fixed_to_f64(p), q)), Some((21000.25, 4.0)));
+    }
+    let log = seen.lock().unwrap().clone();
+    // Logged in once with the username and key; every other request carries the token.
+    let auth: Vec<_> = log.iter().filter(|r| r[1] == "/auth").collect();
+    assert_eq!(auth.len(), 1, "{log:?}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&auth[0][3]).unwrap(), serde_json::json!({"username":"u1","apikey":"KEY1"}));
+    assert!(log.iter().filter(|r| r[1] != "/auth").all(|r| r[2] == "Bearer TOK+1"), "{log:?}");
+    // The front month by volume, its book as price levels, and the bars' load.
+    assert!(log.iter().any(|r| r[1] == "/market/trades/subscribe/s-1?symbols=XCME%3ANQ.H27"), "{log:?}");
+    assert!(log.iter().any(|r| r[1] == "/market/depths/subscribe/s-1?symbols=XCME%3ANQ.H27"), "{log:?}");
+    let bars = log.iter().find(|r| r[1] == "/indicator/s-1/timeBars/subscribe").expect("a time bar subscription");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&bars[3]).unwrap(), serde_json::json!({"symbol":"XCME:NQ.H27","period":1,"barType":"MINUTE","loadSize":5000}));
+    // The stream's address carries the token (encoded).
+    let uri = uri_rx.recv().await.unwrap();
+    assert_eq!(uri, "/stream/s-1?token=TOK%2B1");
+}
+
+#[tokio::test]
+async fn ironbeam_waits_for_a_login_and_says_why_a_refused_one_failed() {
+    use super::ironbeam::{Ironbeam, NEED_LOGIN};
+    use super::keys::DataKeys;
+    let (http, _seen) = ironbeam_rest(|_, _| (401, r#"{"status":"ERROR","message":"Invalid API key"}"#.into())).await;
+    let mut venue = Ironbeam::new(DataKeys::with(&[]));
+    venue.base = Some(http.clone());
+    assert_eq!(venue.check(), Err(NEED_LOGIN.to_string()));
+    let mut venue = Ironbeam::new(DataKeys::with(&[("ironbeam", "user", "u1"), ("ironbeam", "apikey", "BAD")]));
+    venue.base = Some(http);
+    let hub = LiveHub::new(vec![Arc::new(venue)]);
+    let _ = hub.subscribe("ironbeam", "NQ", 60, 0).await;
+    until(&hub, "the refusal", |h| h.status().iter().any(|s| s.venue == "ironbeam" && s.why.contains("Invalid API key") && s.why.contains("retrying in 60 s"))).await;
+}

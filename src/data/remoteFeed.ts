@@ -1,9 +1,10 @@
 /**
- * Pop-out windows share the main window's data. The main window runs a
- * `FeedHost` over a BroadcastChannel; a pop-out uses a `RemoteFeed`, which
- * implements DataFeed by asking the host for bars, trades and book data and
- * applying the host's live updates to its own copies. So every window shows
- * the same prices, and a replay plays in all of them at once.
+ * Chart windows share the sample and replay data. The primary window (see
+ * src/ui/windows.ts) runs a `FeedHost` over a BroadcastChannel; the other windows
+ * use a `RemoteFeed`, which implements DataFeed by asking the host for bars, trades
+ * and book data and applying the host's live updates to its own copies. So every
+ * window shows the same prices, and a replay plays in all of them at once. (Live
+ * sources don't go through here: each window gets them from the core itself.)
  */
 import { clock } from "../clock";
 import { BarSeries } from "./barSeries";
@@ -36,27 +37,31 @@ interface FeedInfo {
 /** Main window: answers pop-outs' data requests and streams updates to them. */
 export class FeedHost {
   private feed: DataFeed;
-  private gen = 0;
+  /** Starts at random: a new host (another window became primary) never matches an old one's messages. */
+  private gen = Math.floor(Math.random() * 1e9);
   private barSubs = new Map<string, { unsub: () => void; series: BarSeries; len: number }>();
   private tapes = new Map<TradeTape, { id: number; len: number; shift: number; subscribed: boolean }>();
   /** Depth books sent to pop-outs, with how many snapshots they have (live books grow). */
   private depths = new Map<DepthBook, { id: number; sent: number; deepSent: number; ladderSent: number }>();
   private nextId = 1;
   private readonly timer: ReturnType<typeof setInterval>;
+  private readonly onMsg = (e: MessageEvent<Msg>) => {
+    if (e.data?.t === "rpc") void this.rpc(e.data);
+  };
 
   constructor(
     private readonly ch: BroadcastChannel,
     feed: DataFeed,
     private readonly isReplay: (f: DataFeed) => boolean,
+    /** Sent with every tick (the replay's position, for the other windows' replay bars). */
+    private readonly tickExtra: () => unknown = () => null,
   ) {
     this.feed = feed;
-    ch.addEventListener("message", (e: MessageEvent<Msg>) => {
-      if (e.data?.t === "rpc") void this.rpc(e.data);
-    });
+    ch.addEventListener("message", this.onMsg);
     this.timer = setInterval(() => this.tick(), 250);
   }
 
-  /** The main window switched data source: pop-outs reconnect. */
+  /** The primary window switched data source: the other windows reconnect. */
   setFeed(feed: DataFeed): void {
     for (const s of this.barSubs.values()) s.unsub();
     this.barSubs.clear();
@@ -69,6 +74,7 @@ export class FeedHost {
 
   dispose(): void {
     clearInterval(this.timer);
+    this.ch.removeEventListener("message", this.onMsg);
     for (const s of this.barSubs.values()) s.unsub();
   }
 
@@ -220,13 +226,13 @@ export class FeedHost {
       }
       depth.push([rec.id, d.length, d.ice.length, d.deep?.length ?? 0]);
     }
-    this.ch.postMessage({ t: "tick", now: clock.now(), states, details, depth, gen: this.gen });
+    this.ch.postMessage({ t: "tick", now: clock.now(), states, details, depth, gen: this.gen, extra: this.tickExtra() });
   }
 }
 
 // ---------------------------------------------------------------- client
 
-/** A pop-out's data source: the main window's feed, over the bridge channel. */
+/** A chart window's data source: the primary window's feed, over the bridge channel. */
 export class RemoteFeed implements DataFeed {
   readonly name: string;
   readonly isSample: boolean;
@@ -247,13 +253,15 @@ export class RemoteFeed implements DataFeed {
   private states: Record<string, FeedState> = {};
   private details: Record<string, string> = {};
   private disposed = false;
+  private tickData: unknown = null;
+  private readonly tickSubs = new Set<() => void>();
   private readonly onMsg = (e: MessageEvent<Msg>) => this.handle(e.data);
 
   private constructor(
     private readonly ch: BroadcastChannel,
     info: FeedInfo & { gen: number },
   ) {
-    this.name = `${info.name} (from the main window)`;
+    this.name = info.name;
     this.isSample = info.isSample;
     this.symbols = info.symbols;
     this.session = info.session;
@@ -264,7 +272,7 @@ export class RemoteFeed implements DataFeed {
     ch.addEventListener("message", this.onMsg);
   }
 
-  /** Connects to the main window's feed. */
+  /** Connects to the primary window's feed (waits for it while it's still starting). */
   static async connect(ch: BroadcastChannel): Promise<RemoteFeed> {
     const info = (await rpcOnce(ch, "info", [])) as FeedInfo & { gen: number };
     return new RemoteFeed(ch, info);
@@ -395,8 +403,20 @@ export class RemoteFeed implements DataFeed {
     d.length = need;
   }
 
+  /** What the host sends with every tick (see FeedHost's `tickExtra`). */
+  get extra(): unknown {
+    return this.tickData;
+  }
+
+  /** Every tick from the host (4 a second). */
+  onTick(fn: () => void): () => void {
+    this.tickSubs.add(fn);
+    return () => this.tickSubs.delete(fn);
+  }
+
   dispose(): void {
     this.disposed = true;
+    this.tickSubs.clear();
     this.ch.removeEventListener("message", this.onMsg);
     for (const p of this.pending.values()) {
       clearTimeout(p.timer);
@@ -414,7 +434,7 @@ export class RemoteFeed implements DataFeed {
       const timer = setTimeout(() => {
         this.pending.delete(n);
         ids.delete(id);
-        rej(new Error("The main window didn't answer"));
+        rej(new Error("The primary window didn't answer"));
       }, 30_000);
       this.pending.set(n, { res, rej, timer });
       ids.set(id, n);
@@ -493,6 +513,8 @@ export class RemoteFeed implements DataFeed {
             if (d.deep) d.deep.length = Math.min(deepLen ?? 0, d.deep.time.length);
           }
         }
+        this.tickData = m.extra ?? null;
+        for (const fn of this.tickSubs) fn();
         return;
       }
     }
@@ -501,22 +523,106 @@ export class RemoteFeed implements DataFeed {
 
 const ids = new Map<string, number>();
 
-/** One request before the RemoteFeed exists (the feed's description). */
+/** A replay's position, sent with the host's ticks. */
+export interface ReplayState {
+  start: number;
+  end: number;
+  cursor: number;
+  playing: boolean;
+  speed: number;
+  atEnd: boolean;
+}
+
+export type ReplayCmd = { op: "play" | "pause" | "exit" } | { op: "speed" | "seek"; arg: number };
+
+/** The primary window's replay, seen and driven from another window (for its replay bar). */
+export class RemoteReplay {
+  private st: ReplayState;
+  private readonly subs = new Set<() => void>();
+  private readonly unsub: () => void;
+
+  constructor(
+    feed: RemoteFeed,
+    private readonly send: (c: ReplayCmd) => void,
+  ) {
+    this.st = (feed.extra as ReplayState | null) ?? { start: 0, end: 0, cursor: 0, playing: false, speed: 1, atEnd: false };
+    this.unsub = feed.onTick(() => {
+      const next = feed.extra as ReplayState | null;
+      if (!next) return;
+      const changed = next.cursor !== this.st.cursor || next.playing !== this.st.playing || next.speed !== this.st.speed || next.end !== this.st.end;
+      this.st = next;
+      if (changed) for (const fn of this.subs) fn();
+    });
+  }
+
+  get start(): number {
+    return this.st.start;
+  }
+  get end(): number {
+    return this.st.end;
+  }
+  get cursor(): number {
+    return this.st.cursor;
+  }
+  get playing(): boolean {
+    return this.st.playing;
+  }
+  get speed(): number {
+    return this.st.speed;
+  }
+  get atEnd(): boolean {
+    return this.st.atEnd;
+  }
+  play(): void {
+    this.send({ op: "play" });
+  }
+  pause(): void {
+    this.send({ op: "pause" });
+  }
+  setSpeed(x: number): void {
+    this.send({ op: "speed", arg: x });
+  }
+  seek(t: number): void {
+    this.send({ op: "seek", arg: t });
+  }
+  exit(): void {
+    this.send({ op: "exit" });
+  }
+  onCursor(cb: () => void): () => void {
+    this.subs.add(cb);
+    return () => this.subs.delete(cb);
+  }
+  dispose(): void {
+    this.unsub();
+    this.subs.clear();
+  }
+}
+
+/**
+ * One request before the RemoteFeed exists (the feed's description). Asked again every 700 ms:
+ * the primary window may still be starting (all windows open together at launch).
+ */
 function rpcOnce(ch: BroadcastChannel, method: string, args: unknown[]): Promise<unknown> {
   const id = `${Math.random().toString(36).slice(2)}-info`;
   return new Promise((res, rej) => {
-    const timer = setTimeout(() => {
-      ch.removeEventListener("message", on);
-      rej(new Error("The main window didn't answer"));
-    }, 15_000);
-    const on = (e: MessageEvent<Msg>) => {
-      if (e.data?.t !== "rpc-res" || e.data.id !== id) return;
+    const ask = () => ch.postMessage({ t: "rpc", id, method, args });
+    const again = setInterval(ask, 700);
+    const stop = () => {
+      clearInterval(again);
       clearTimeout(timer);
       ch.removeEventListener("message", on);
+    };
+    const timer = setTimeout(() => {
+      stop();
+      rej(new Error("The primary FutureCharts window didn't answer"));
+    }, 20_000);
+    const on = (e: MessageEvent<Msg>) => {
+      if (e.data?.t !== "rpc-res" || e.data.id !== id) return;
+      stop();
       if (e.data.error) rej(new Error(String(e.data.error)));
       else res(e.data.result);
     };
     ch.addEventListener("message", on);
-    ch.postMessage({ t: "rpc", id, method, args });
+    ask();
   });
 }
