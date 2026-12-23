@@ -205,17 +205,18 @@ fn parse_rfc3339(s: &str) -> Option<i64> {
     Some(((y - 1970) * 372 + (m - 1) * 31 + (d - 1)) * 86400)
 }
 
-/// Sends a request and streams the reply's lines to the window as "ai-event" {id, lines} batches,
-/// then {id, done} or {id, error}.
+/// Sends a request and streams the reply's lines to the window that asked as "ai-event"
+/// {id, lines} batches, then {id, done} or {id, error}.
 #[tauri::command]
-pub fn ai_stream(app: tauri::AppHandle, state: tauri::State<'_, AiState>, id: u64, provider: String, model: String, body: Value) -> Result<(), String> {
+pub fn ai_stream(app: tauri::AppHandle, window: tauri::Window, state: tauri::State<'_, AiState>, id: u64, provider: String, model: String, body: Value) -> Result<(), String> {
     check_provider(&provider)?;
     let key = read_keys(&keys_file(&app)?).remove(&provider).ok_or_else(|| "No API key set for this provider (Settings → AI)".to_string())?;
     let (url, headers, body) = stream_request(&provider, &model, &key, body)?;
     let handle = app.clone();
+    let label = window.label().to_string();
     let task = tauri::async_runtime::spawn(async move {
         let emit = |v: Value| {
-            let _ = handle.emit_to("main", "ai-event", v);
+            let _ = handle.emit_to(label.as_str(), "ai-event", v);
         };
         match run_stream(&url, &headers, &body, |lines| emit(json!({ "id": id, "lines": lines }))).await {
             Ok(()) => emit(json!({ "id": id, "done": true })),

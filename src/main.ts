@@ -11,16 +11,16 @@ import "./fonts";
 import { appearance, onAppearanceChange, setAppearance, THEME_PRESETS } from "./ui/themes";
 import type { DataFeed } from "./data/feed";
 import { SampleFeed } from "./data/sampleFeed";
-import { BRIDGE_CHANNEL, FeedHost, RemoteFeed } from "./data/remoteFeed";
+import { BRIDGE_CHANNEL, FeedHost, RemoteFeed, RemoteReplay, type ReplayCmd, type ReplayState } from "./data/remoteFeed";
 import { resetMemos } from "./indicators/incremental";
 import { heatGLConfig, heatCost } from "./indicators/heatGL";
 import { cvdWorkerConfig } from "./indicators/defs/cvdHeatmap";
 import { debugState } from "./chart/debug";
 import { ReplayFeed, parseDeepBook, parseReplayCache } from "./data/replayFeed";
 import { OrderFlowPanel } from "./ui/orderFlowPanel";
-import { DataSourceMenu, ReplayBar, inDesktopApp, loadSavedSource, openReplayFolder, rememberSource } from "./ui/dataSource";
+import { DataSourceMenu, ReplayBar, inDesktopApp, loadSavedSource, openReplayFolder, pickReplayFolder, rememberSource, type ReplayControl } from "./ui/dataSource";
 import { INDICATORS } from "./indicators/registry";
-import { DEFAULT_DISPLAY_TZ, setSessionProfile } from "./time";
+import { setSessionProfile } from "./time";
 import { LiveFeed, VENUES, setVenueTiming, categoryOf, fakeTransport, loadVenueSymbols, registerCachedProducts, symbolsIn, tauriTransport, venueLabel, type MarketCategory } from "./data/liveFeed";
 import { ChartTypeMenu } from "./ui/chartTypeMenu";
 import { DrawStyleBar } from "./ui/drawStyleBar";
@@ -36,8 +36,9 @@ import { LayoutPicker } from "./ui/layoutPicker";
 import { SettingsDialog } from "./ui/settingsDialog";
 import { StatusBar } from "./ui/statusbar";
 import { Toolbar } from "./ui/toolbar";
-import { DEFAULT_LAYOUT, LAYOUT_GROUPS, layoutName } from "./workspace/layouts";
-import { DEFAULT_SYNC, LINK_GROUPS, Workspace, type SyncKey, type WorkspaceState } from "./workspace/workspace";
+import { LAYOUT_GROUPS, layoutName } from "./workspace/layouts";
+import { LINK_GROUPS, Workspace, type SyncKey, type WorkspaceState } from "./workspace/workspace";
+import { PENDING_OPEN_KEY, TZ_KEY, adaptImport, addClosed, blankWindow, blankWorkspace, cleanTabs, closedWindows, forgetClosed, loadTz, loadWindow, migrateV1, newWindowId, removeWindow, saveTz, saveWindow, takeClosed, windowName, type WindowTabs } from "./workspace/appState";
 import { SYMBOLS, TIMEFRAMES } from "./data/symbols";
 import { keymap, type Action } from "./ui/keymap";
 import { CommandPalette, type Command } from "./ui/palette";
@@ -47,7 +48,9 @@ import { initLoadingImage } from "./ui/loadingImage";
 import { copyShot, saveShot } from "./ui/screenshot";
 import { exportSettings, importSettings } from "./ui/backup";
 import { LayoutTabs, newTabId, type TabState } from "./ui/layoutTabs";
-import { PopoutClient, PopoutManager, popoutTabId } from "./ui/popout";
+import { WindowLink, myBounds } from "./ui/windows";
+import { inTauri } from "./ui/saveFile";
+import { setChatWindow } from "./ai/chat";
 import { toast } from "./ui/toast";
 import { ChartPanel } from "./ui/chartPanel";
 import { ChartSettingsDialog } from "./ui/chartSettingsDialog";
@@ -58,7 +61,7 @@ import { crossfade } from "./ui/motion";
 import { setChartBackdrop } from "./chart/chart";
 import { chartTemplates } from "./workspace/templates";
 import { installDropdowns } from "./ui/dropdown";
-import { dataSetting, hasDataKey, loadDataKeys, onDataKeysChange, renderDataKeys } from "./ui/dataKeys";
+import { dataSetting, hasDataKey, loadDataKeys, onDataKeysChange, reloadDataKeys, renderDataKeys } from "./ui/dataKeys";
 import { ALERT_DRAWINGS, AlertEngine, autoName, fmtNum } from "./alerts/engine";
 import { AlertDialog } from "./alerts/dialog";
 import { AlertPanel, deletedToast } from "./alerts/panel";
@@ -69,90 +72,110 @@ import type { AlertLine, AlertMark } from "./chart/chart";
 // App-drawn dropdown lists for every <select> (WebView2's native popup has bugs).
 installDropdowns();
 
-interface AppState {
+/** This window's layout tabs, and the app-wide time zone. */
+interface AppState extends WindowTabs {
   tz: string;
-  tabs: TabState[];
-  activeTab: string;
-}
-
-const STORAGE_KEY = "b3ar-charts:v1";
-const LEGACY_KEY = "b3ar-charts:v0";
-
-const blankWorkspace = (symbol = "MNQ", tf = "2m"): WorkspaceState => ({ layout: DEFAULT_LAYOUT, sizes: {}, slots: [{ symbol, tf }], active: 0, sync: { ...DEFAULT_SYNC } });
-
-function defaultState(): AppState {
-  const id = newTabId();
-  return { tz: DEFAULT_DISPLAY_TZ, tabs: [{ id, name: "Layout 1", workspace: blankWorkspace() }], activeTab: id };
-}
-
-function loadState(): AppState {
-  const state = defaultState();
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const saved = JSON.parse(raw) as Partial<AppState> & { workspace?: WorkspaceState };
-      if (typeof saved.tz === "string") state.tz = saved.tz;
-      if (Array.isArray(saved.tabs) && saved.tabs.length) {
-        state.tabs = saved.tabs.filter((t) => t && t.id && t.workspace).map((t) => ({ ...t, workspace: { ...blankWorkspace(), ...t.workspace } }));
-        state.activeTab = state.tabs.some((t) => t.id === saved.activeTab) ? String(saved.activeTab) : state.tabs[0].id;
-      } else if (saved.workspace) {
-        // Before layout tabs (v1.5 and earlier): one workspace becomes the first tab.
-        state.tabs[0].workspace = { ...state.tabs[0].workspace, ...saved.workspace };
-      }
-      if (!state.tabs.length) return defaultState();
-      return state;
-    }
-    // Carry over the single-chart settings from v0.
-    const legacy = localStorage.getItem(LEGACY_KEY);
-    if (legacy) {
-      const v0 = JSON.parse(legacy) as { symbol?: string; tf?: string; tz?: string };
-      if (v0.tz) state.tz = v0.tz;
-      if (v0.symbol && v0.tf) state.tabs[0].workspace.slots = [{ symbol: v0.symbol, tf: v0.tf }];
-    }
-  } catch {
-    /* storage unavailable or corrupt: use defaults */
-  }
-  return state;
 }
 
 // ---------------------------------------------------------------- window role
 
-/** Pop-outs and the main window talk over this channel (data, tab state). */
 /** Set once the alert engine exists (called from code that can run before it does). */
 const alertHooks = { visuals: () => {}, feedChanged: () => {} };
 
-const bridge: BroadcastChannel | null = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(BRIDGE_CHANNEL) : null;
-const popId = bridge ? await popoutTabId() : null;
-const isPopout = !!popId;
+/** Chart windows talk over this channel (shared data, tabs moving between windows, who's open). */
+const bridge = new BroadcastChannel(BRIDGE_CHANNEL);
+const win = await WindowLink.init(bridge);
+setChatWindow(win.id);
 
 // Live sources' product lists from last time: charts saved on any of their symbols restore.
 registerCachedProducts();
 // A new install opens with the example layouts.
-if (!isPopout) applyStarterOnFirstRun();
-const state = loadState();
-let popTab: TabState | null = null;
-let feed: DataFeed;
-if (isPopout) {
-  try {
-    const joined = await PopoutClient.join(bridge!, popId!);
-    if (!joined.state) throw new Error("This layout tab no longer exists in the main window.");
-    popTab = joined.state;
-    state.tz = joined.tz;
-    feed = await RemoteFeed.connect(bridge!);
-  } catch (e) {
-    document.getElementById("chart-root")!.innerHTML = `<div class="popout-error">${e instanceof Error ? e.message : String(e)}<br>Close this window and pop the tab out again from the main window.</div>`;
-    throw e;
+if (win.primary) applyStarterOnFirstRun();
+// Layouts from before windows had their own tabs (v1): this window takes the ones that
+// weren't popped out, each popped-out tab opens in a window of its own (openPending).
+const migration = win.primary ? migrateV1() : null;
+// A window reopened from the closed list, or a browser window reloaded after closing.
+const reclaimed = takeClosed(win.id);
+const state: AppState = { ...(migration?.first ?? loadWindow(win.id) ?? reclaimed ?? blankWindow()), tz: loadTz() };
+// Saved at once: a window's tabs exist from the moment it opens.
+saveWindow(win.id, { tabs: state.tabs, activeTab: state.activeTab });
+
+/** A live source's feed: the venue's symbols first (saved ones at once), opening on the category's lead symbol. */
+async function makeLiveFeed(venueId: string, category: MarketCategory | undefined, transport: ReturnType<typeof tauriTransport>, interactive: boolean): Promise<LiveFeed | null> {
+  const venue = VENUES.find((v) => v.id === venueId);
+  if (!venue) return null;
+  // Sources on your own account: ask for the key first.
+  if (venue.key && transport.needsKeys !== false) {
+    await loadDataKeys();
+    if (!hasDataKey(venue.key)) {
+      if (interactive) {
+        toast(`${venue.name} needs your API key: add it in Settings → Data sources, then pick ${venue.name} again.`, "error", 8000);
+        appSettings.open("data");
+      }
+      return null;
+    }
   }
-} else {
-  // Tabs that were popped out reopen below; a browser can't reopen windows by itself.
-  if (!inDesktopApp()) for (const t of state.tabs) t.popped = false;
-  if (state.tabs.every((t) => t.popped)) state.tabs[0].popped = false;
-  if (state.tabs.find((t) => t.id === state.activeTab)?.popped) state.activeTab = state.tabs.find((t) => !t.popped)!.id;
-  feed = new SampleFeed();
+  await loadVenueSymbols(venue, transport, () => refreshToolbar());
+  const lead = category ? symbolsIn(venue, category)[0]?.symbol : undefined;
+  return new LiveFeed(venue, transport, lead);
 }
-document.documentElement.classList.toggle("is-popout", isPopout);
+
+/**
+ * The data every window shows is the same source (Settings: the data source key). Live sources
+ * come from the core in each window; sample data and replays come from the primary window.
+ */
+async function firstFeed(): Promise<DataFeed> {
+  if (win.primary) return new SampleFeed();
+  const saved = loadSavedSource();
+  if (saved.kind === "live" && saved.venue && inDesktopApp()) {
+    const live = await makeLiveFeed(saved.venue, saved.category, tauriTransport(), false).catch(() => null);
+    if (live) return live;
+  }
+  try {
+    return await RemoteFeed.connect(bridge);
+  } catch (e) {
+    console.error(e);
+    setTimeout(() => toast("Couldn't reach the other FutureCharts window for data: showing sample data.", "error", 8000), 1500);
+    return new SampleFeed();
+  }
+}
+
+let feed: DataFeed = await firstFeed();
 setSessionProfile(feed.session ?? "cme");
-const feedHost = !isPopout && bridge ? new FeedHost(bridge, feed, (f) => f instanceof ReplayFeed) : null;
+
+/** The replay's position, for the other windows' replay bars (and to resume it if this window closes). */
+let replayPosAt = 0;
+function replayExtra(): ReplayState | null {
+  const f = feed;
+  if (!(f instanceof ReplayFeed)) return null;
+  const st: ReplayState = { start: f.start, end: f.end, cursor: f.cursor, playing: f.playing, speed: f.speed, atEnd: f.atEnd };
+  if (Date.now() - replayPosAt > 1000) saveReplayPos(st);
+  return st;
+}
+const REPLAY_POS_KEY = "b3ar-charts:v2:replay-pos";
+function saveReplayPos(st: ReplayState | null = replayExtra()): void {
+  replayPosAt = Date.now();
+  const dir = loadSavedSource().dir;
+  if (!st || !dir) return;
+  try {
+    localStorage.setItem(REPLAY_POS_KEY, JSON.stringify({ dir, cursor: st.cursor, speed: st.speed, playing: st.playing, at: Date.now() }));
+  } catch {
+    /* ignore */
+  }
+}
+/** Where the replay was, if the primary window closed during it a moment ago. */
+function resumeReplayPos(dir: string): { cursor: number; speed: number; playing: boolean } | null {
+  try {
+    const v = JSON.parse(localStorage.getItem(REPLAY_POS_KEY) ?? "null") as { dir: string; cursor: number; speed: number; playing: boolean; at: number } | null;
+    return v && v.dir === dir && Date.now() - v.at < 60_000 ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+const makeHost = (f: DataFeed) => new FeedHost(bridge, f, (x) => x instanceof ReplayFeed, replayExtra);
+/** The primary window serves its feed to the others. */
+let feedHost: FeedHost | null = win.primary ? makeHost(feed) : null;
 
 const ofPanel = new OrderFlowPanel();
 const chartPanel = new ChartPanel({
@@ -182,18 +205,13 @@ let saveTimer: ReturnType<typeof setTimeout> | null = null;
 /** Set while importing settings: nothing may overwrite the imported state. */
 let frozen = false;
 
+/** Set once this window is closing (its tabs are saved, or moved to the closed list). */
+let closing = false;
+
 function saveNow(): void {
-  if (frozen) return;
-  if (isPopout) {
-    popClient?.sendState();
-    return;
-  }
+  if (frozen || closing) return;
   activeTab().workspace = workspace.serialize();
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    /* ignore */
-  }
+  saveWindow(win.id, { tabs: state.tabs, activeTab: state.activeTab });
 }
 
 function persist(): void {
@@ -280,12 +298,14 @@ shotMenuBtn.addEventListener("click", () => {
   ]);
 });
 const gearBtn = iconBtn("M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z", "", () => appSettings.open("appearance"));
+const windowsBtn = iconBtn("M3 7h13v11H3zM7 7V4h14v11h-5", "", () => windowsMenu(windowsBtn));
 const paletteBtn = iconBtn("M10.5 18a7.5 7.5 0 1 0 0-15 7.5 7.5 0 0 0 0 15zM21 21l-5-5", "", () => keymap.run("palette"));
 function refreshIconTitles(): void {
   maxBtn.title = `${workspace?.maximized ? "Restore the layout" : "Maximize the active chart"}${keyHint("maximize")}`;
   shotBtn.title = `Copy chart image to the clipboard${keyHint("shot-chart")}`;
   gearBtn.title = `Settings: theme, shortcuts, backup${keyHint("settings")}`;
   paletteBtn.title = `Command palette${keyHint("palette")}`;
+  windowsBtn.title = `Windows: new, open, reopen closed${keyHint("window-new")}`;
   indicatorsBtn.title = `Indicators${keyHint("indicators")}`;
   refreshHistory();
 }
@@ -326,25 +346,45 @@ const toolbar = new Toolbar(
     onTimeframe: (tf) => workspace.setTimeframe(tf),
   },
   [chartTypeMenu.button, indicatorsBtn, templatesMenu.button, layoutPicker.button, maxBtn, historyGroup, shotGroup, ofPanel.button, chartPanel.button],
-  [paletteBtn, gearBtn],
+  [windowsBtn, paletteBtn, gearBtn],
 );
 
-// ---------------------------------------------------------------- layout tabs (main window)
+// ---------------------------------------------------------------- layout tabs
 
-const tabBar = isPopout ? null : new LayoutTabs({
+const tabBar = new LayoutTabs({
   onSwitch: (id) => switchTab(id),
   onNew: () => newTab(),
   onRename: (id, name) => {
     const t = state.tabs.find((x) => x.id === id);
     if (!t) return;
     t.name = name;
-    if (t.popped) popouts?.rename(id, name);
     renderTabs();
     persist();
   },
   onDuplicate: (id) => duplicateTab(id),
   onClose: (id) => closeTab(id),
-  onPopOut: (id) => void popOut(id),
+  onMoveToWindow: (id, to) => void moveTabToWindow(id, to),
+  windows: () => win.peers().map((p) => ({ id: p.id, title: p.title || "Untitled window" })),
+  dragData: (id) => JSON.stringify({ from: win.id, tab: id }),
+  onDragOut: (id, x, y) => {
+    // Dropped on another window's tabs, that window asks for it (win-tab-pull) at about the
+    // same time: wait a moment so it doesn't also get a window of its own.
+    setTimeout(() => {
+      if (!pulled.delete(id)) void moveTabToWindow(id, null, { x, y });
+    }, 350);
+  },
+  onDropIn: (data, at) => {
+    let d: { from?: string; tab?: string };
+    try {
+      d = JSON.parse(data) as typeof d;
+    } catch {
+      return false;
+    }
+    if (!d.from || !d.tab || d.from === win.id) return false;
+    dropAt = at;
+    win.post({ t: "win-tab-pull", to: d.from, tab: d.tab, by: win.id });
+    return true;
+  },
   onMove: (id, to) => {
     const t = state.tabs.find((x) => x.id === id);
     if (!t) return;
@@ -354,10 +394,18 @@ const tabBar = isPopout ? null : new LayoutTabs({
     persist();
   },
 });
-if (tabBar) document.getElementById("app")!.insertBefore(tabBar.root, document.getElementById("workarea"));
+document.getElementById("app")!.insertBefore(tabBar.root, document.getElementById("workarea"));
+
+/** The window's title: its active tab, then the app. */
+function refreshTitle(): void {
+  void win.setTitle(`${activeTab().name} · FutureCharts`);
+  win.announce();
+}
+win.describeWith(() => ({ title: activeTab().name, tabs: state.tabs.map((t) => ({ id: t.id, name: t.name })) }));
 
 function renderTabs(): void {
-  tabBar?.update(state.tabs, state.activeTab);
+  tabBar.update(state.tabs, state.activeTab);
+  refreshTitle();
 }
 
 function nextTabName(): string {
@@ -368,10 +416,6 @@ function switchTab(id: string): void {
   layoutEditor?.done();
   const t = state.tabs.find((x) => x.id === id);
   if (!t) return;
-  if (t.popped) {
-    void popouts?.focus(id);
-    return;
-  }
   if (id === state.activeTab) return;
   activeTab().workspace = workspace.serialize();
   state.activeTab = id;
@@ -416,23 +460,7 @@ function closeTab(id: string): void {
   if (!t || state.tabs.length < 2) return;
   const wasActive = id === state.activeTab;
   if (wasActive) t.workspace = workspace.serialize();
-  if (t.popped) popouts?.close(id);
-  t.popped = false;
-  const i = state.tabs.indexOf(t);
-  state.tabs.splice(i, 1);
-  if (id === state.activeTab) {
-    const next = state.tabs.slice(i).concat(state.tabs.slice(0, i).reverse()).find((x) => !x.popped);
-    if (next) {
-      state.activeTab = next.id;
-      workspace.replaceState(next.workspace);
-    } else {
-      const fresh: TabState = { id: newTabId(), name: nextTabName(), workspace: blankWorkspace() };
-      state.tabs.push(fresh);
-      state.activeTab = fresh.id;
-      workspace.replaceState(fresh.workspace);
-    }
-    history.drop((k) => k.startsWith("ind:") || k.startsWith("type:") || k.startsWith("layout:"));
-  }
+  const i = dropTab(t);
   renderTabs();
   refreshToolbar();
   persist();
@@ -470,52 +498,185 @@ history.onRecord((label, step) => {
   });
 });
 
-async function popOut(id: string): Promise<void> {
+/**
+ * Takes a tab out of this window (closed, or moved to another one); the next one shows.
+ * Returns where it was. The last tab can't go: the caller closes the window instead.
+ */
+function dropTab(t: TabState): number {
+  const i = state.tabs.indexOf(t);
+  if (i < 0) return -1;
+  state.tabs.splice(i, 1);
+  if (t.id === state.activeTab) {
+    const next = state.tabs[Math.min(i, state.tabs.length - 1)];
+    if (next) {
+      state.activeTab = next.id;
+      workspace.replaceState(next.workspace);
+    } else {
+      const fresh: TabState = { id: newTabId(), name: nextTabName(), workspace: blankWorkspace() };
+      state.tabs.push(fresh);
+      state.activeTab = fresh.id;
+      workspace.replaceState(fresh.workspace);
+    }
+    history.drop((k) => k.startsWith("ind:") || k.startsWith("type:") || k.startsWith("layout:"));
+  }
+  return i;
+}
+
+// ---------------------------------------------------------------- windows
+
+/** Set when this window closes because its last tab moved to another window (nothing to reopen). */
+let emptied = false;
+
+/**
+ * Moves a layout tab to another window (`to`: its id), or to a new window (`to` null,
+ * optionally at `at`, screen coordinates). It leaves this window once the other one has it;
+ * moving the last tab closes this window.
+ */
+async function moveTabToWindow(id: string, to: string | null, at?: { x: number; y: number }): Promise<boolean> {
+  layoutEditor?.done();
   const t = state.tabs.find((x) => x.id === id);
-  if (!t || !popouts) return;
-  if (t.popped) {
-    void popouts.focus(id);
-    return;
+  if (!t) return false;
+  if (id === state.activeTab) t.workspace = workspace.serialize();
+  const copy = JSON.parse(JSON.stringify(t)) as TabState;
+  if (to === null) {
+    if (state.tabs.length < 2) {
+      toast("This is the window's only tab: it's already in a window of its own.");
+      return false;
+    }
+    const nid = newWindowId();
+    saveWindow(nid, { tabs: [copy], activeTab: copy.id });
+    const b = myBounds();
+    const bounds = at ? { x: Math.round(at.x - 120), y: Math.round(at.y - 20), w: b.w, h: b.h } : { ...b, x: b.x + 36, y: b.y + 36 };
+    if (!(await win.open(nid, bounds))) {
+      removeWindow(nid);
+      toast("Couldn't open a new window (pop-ups blocked?)", "error");
+      return false;
+    }
+  } else if (!(await win.sendTab(to, copy))) {
+    toast("That window didn't answer: the tab stays here.", "error");
+    return false;
   }
-  if (id === state.activeTab) {
-    t.workspace = workspace.serialize();
-    // The main window needs a tab of its own: make a new one if this was the last.
-    const other = state.tabs.find((x) => x.id !== id && !x.popped);
-    if (other) switchTab(other.id);
-    else newTab();
+  if (!state.tabs.includes(t)) return true;
+  if (state.tabs.length === 1) {
+    // Its only tab left: this window closes, with nothing to reopen.
+    emptied = true;
+    void win.close();
+    return true;
   }
-  t.popped = true;
+  dropTab(t);
+  renderTabs();
+  refreshToolbar();
+  persist();
+  return true;
+}
+
+/** Tabs dragged from here onto another window's tabs (it asked for them). */
+const pulled = new Set<string>();
+/** Where a tab dragged here from another window goes (else: the end). */
+let dropAt: number | null = null;
+win.on("win-tab-pull", (m) => {
+  if (m.to !== win.id) return;
+  const id = String(m.tab ?? "");
+  pulled.add(id);
+  setTimeout(() => pulled.delete(id), 2000);
+  void moveTabToWindow(id, String(m.by ?? ""));
+});
+
+// A tab another window moved here: at the end, or where it was dropped.
+win.acceptTabs((tab) => {
+  if (closing || frozen) return false;
+  const t = cleanTabs([tab])[0];
+  if (!t) return false;
+  if (state.tabs.some((x) => x.id === t.id)) t.id = newTabId();
+  state.tabs.splice(dropAt ?? state.tabs.length, 0, t);
+  dropAt = null;
+  switchTab(t.id);
   renderTabs();
   persist();
-  if (!(await popouts.open(t))) {
-    t.popped = false;
-    renderTabs();
+  return true;
+});
+
+/**
+ * This window closes: its tabs are saved. Closing one of several keeps it in "Reopen closed
+ * window"; closing the last one (or quitting) keeps it to open again next time.
+ */
+void win.onClosing((last) => {
+  if (win.primary) saveReplayPos();
+  if (frozen) {
+    closing = true;
+    return;
+  }
+  saveNow();
+  closing = true;
+  if (last) return;
+  if (!emptied) addClosed({ id: win.id, closedAt: Date.now(), tabs: state.tabs, activeTab: state.activeTab, bounds: myBounds() });
+  // A browser window keeps its tabs too: a reload takes it back from the closed list.
+  if (inTauri() || emptied) removeWindow(win.id);
+});
+
+/** Opens a new window with one blank tab on the active chart's symbol, a little down and right of this one. */
+async function newWindow(): Promise<void> {
+  const nid = newWindowId();
+  saveWindow(nid, blankWindow(workspace.activeSpec.symbol, workspace.activeTimeframe.id));
+  const b = myBounds();
+  if (!(await win.open(nid, { ...b, x: b.x + 36, y: b.y + 36 }))) {
+    removeWindow(nid);
     toast("Couldn't open a new window (pop-ups blocked?)", "error");
   }
 }
 
-const popouts =
-  !isPopout && bridge
-    ? new PopoutManager(bridge, {
-        tab: (id) => state.tabs.find((t) => t.id === id),
-        tz: () => state.tz,
-        onState: (id, ws, b) => {
-          const t = state.tabs.find((x) => x.id === id);
-          if (!t || !ws) return;
-          t.workspace = ws;
-          if (b && b.w > 100 && b.h > 100) t.bounds = b;
-          persist();
-        },
-        onClosed: (id) => {
-          const t = state.tabs.find((x) => x.id === id);
-          if (!t || !t.popped) return;
-          t.popped = false;
-          renderTabs();
-          persist();
-        },
-        onTz: (tz) => setTz(tz),
-      })
-    : null;
+/** Opens a closed window again, as it was. */
+async function reopenClosed(id?: string): Promise<void> {
+  const c = takeClosed(id ?? closedWindows()[0]?.id ?? "");
+  if (!c) {
+    toast("No closed windows to reopen");
+    return;
+  }
+  saveWindow(c.id, { tabs: c.tabs, activeTab: c.activeTab });
+  if (!(await win.open(c.id, c.bounds))) {
+    removeWindow(c.id);
+    addClosed(c);
+    toast("Couldn't open the window (pop-ups blocked?)", "error");
+  }
+}
+
+function clearClosed(): void {
+  const all = closedWindows();
+  for (const c of all) forgetClosed(c.id);
+  toast(all.length === 1 ? "Forgot 1 closed window" : `Forgot ${all.length} closed windows`);
+}
+
+/** "3 min ago", "yesterday 14:05". */
+function ago(t: number): string {
+  const s = Math.round((Date.now() - t) / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  const d = new Date(t);
+  const hm = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (s < 86_400 && d.getDate() === new Date().getDate()) return `today ${hm}`;
+  return `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${hm}`;
+}
+
+const esc = (x: string) => x.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+
+/** The Windows menu (toolbar button): new, the open windows, closed ones to reopen, quit. */
+function windowsMenu(anchor: HTMLElement): void {
+  const r = anchor.getBoundingClientRect();
+  const items: ([string, () => void, string?, boolean?] | null)[] = [["New window", () => void newWindow(), keymap.keys("window-new")[0]]];
+  items.push(null, [`${esc(activeTab().name)} <small>(this window)</small>`, () => {}, undefined, true]);
+  for (const p of win.peers()) items.push([esc(p.title || "Untitled window"), () => void win.focus(p.id)]);
+  const closed = closedWindows();
+  items.push(null);
+  if (!closed.length) items.push(["Reopen closed window", () => {}, keymap.keys("window-reopen")[0], true]);
+  closed.forEach((c, k) => {
+    const n = c.tabs.length;
+    items.push([`Reopen “${esc(windowName(c))}” <small>${n} tab${n === 1 ? "" : "s"} · ${ago(c.closedAt)}</small>`, () => void reopenClosed(c.id), k ? undefined : keymap.keys("window-reopen")[0]]);
+  });
+  if (closed.length) items.push(["Clear closed windows", clearClosed]);
+  items.push(null, ["Close window", () => void win.close(), keymap.keys("window-close")[0]]);
+  if (inTauri()) items.push(["Quit FutureCharts", () => void win.quit(), keymap.keys("quit")[0]]);
+  menuAt(r.left, r.bottom + 4, items);
+}
 
 // ---------------------------------------------------------------- workspace
 
@@ -523,7 +684,7 @@ const popouts =
 let layoutEditor: LayoutEditor | null = null;
 /** The animated background (click effects go to it). */
 let ambient: Ambient | null = null;
-const workspace: Workspace = new Workspace(document.getElementById("chart-root")!, feed, isPopout ? popTab!.workspace : activeTab().workspace, state.tz, {
+const workspace: Workspace = new Workspace(document.getElementById("chart-root")!, feed, activeTab().workspace, state.tz, {
   onActiveChange: () => {
     refreshToolbar();
     layoutEditor?.refresh();
@@ -655,14 +816,6 @@ function menuAt(x: number, y: number, items: ([string, () => void, string?, bool
 }
 renderTabs();
 
-const popClient = isPopout
-  ? new PopoutClient(bridge!, popId!, () => workspace.serialize(), {
-      onTz: (tz) => applyTz(tz),
-      onRename: (name) => void popClient?.setTitle(name),
-    })
-  : null;
-if (popClient && popTab) void popClient.setTitle(popTab.name);
-
 onAppearanceChange(() => workspace.refreshTheme());
 // Animated background behind the charts (Settings → Appearance → Animations).
 ambient = new Ambient(document.getElementById("chart-root")!, (on) => {
@@ -671,24 +824,20 @@ ambient = new Ambient(document.getElementById("chart-root")!, (on) => {
 });
 
 // Chartscript: the user's own indicators, and the editor (button at the bottom of the left
-// toolbar, Alt+E). Pop-out windows run scripts but don't have the editor.
+// toolbar, Alt+E).
 scripts.onDefChanged((defId, codeChanged) => {
   for (const c of workspace.charts) c.refreshIndicatorDef(defId, codeChanged);
 });
 void scripts.ready();
 // Scripts edited in another editor: picked up when the app gets focus back.
 window.addEventListener("focus", () => void scripts.reload());
-const chartscriptEditor = isPopout
-  ? null
-  : new ChartscriptEditor(document.getElementById("script-panel")!, {
-      activeContext: () => workspace.activeChart.computeContext(),
-      onAnyChart: (defId) => workspace.charts.some((c) => c.hasIndicator(defId)),
-      addToChart: (defId) => workspace.addIndicator(defId),
-    });
-if (chartscriptEditor) {
-  document.getElementById("leftbar-foot")!.append(chartscriptEditor.button);
-  onAppearanceChange(() => chartscriptEditor.refreshTheme());
-} else document.getElementById("leftbar-foot")!.remove();
+const chartscriptEditor = new ChartscriptEditor(document.getElementById("script-panel")!, {
+  activeContext: () => workspace.activeChart.computeContext(),
+  onAnyChart: (defId) => workspace.charts.some((c) => c.hasIndicator(defId)),
+  addToChart: (defId) => workspace.addIndicator(defId),
+});
+document.getElementById("leftbar-foot")!.append(chartscriptEditor.button);
+onAppearanceChange(() => chartscriptEditor.refreshTheme());
 
 // Drawing tools: left toolbar, floating style bar, settings.
 const drawToolbar = new DrawToolbar(document.getElementById("drawbar")!, () => workspace.activeChart.drawings);
@@ -745,12 +894,10 @@ function applyTz(tz: string): void {
   statusbar.setTz(tz);
 }
 
-/** Time zone picked in this window: every window follows. */
+/** Time zone picked in this window: every window follows (the storage event, below). */
 function setTz(tz: string): void {
   applyTz(tz);
-  if (isPopout) popClient?.setTz(tz);
-  else popouts?.sendTz(tz);
-  persist();
+  saveTz(tz);
 }
 
 const statusbar = new StatusBar(document.getElementById("statusbar")!, state.tz, (tz) => setTz(tz));
@@ -768,13 +915,13 @@ function useFeed(next: DataFeed): void {
   workspace.setFeed(next);
   alertHooks.feedChanged();
   if (old !== next) old.dispose();
-  replayBar?.attach(next);
+  attachReplayBar(next);
   feedHost?.setFeed(next);
   statusbar.setNote(noteFor(next));
   if (next instanceof ReplayFeed) next.onCursor(() => refreshToolbar());
   if (next instanceof LiveFeed) {
     next.onStatus(() => refreshToolbar());
-    // Past trades arrived for a symbol: reload the charts (and pop-outs) on the new data.
+    // Past trades arrived for a symbol: reload the charts (and the other windows) on the new data.
     next.onReset(() => {
       if (feed !== next) return;
       workspace.setFeed(next);
@@ -795,6 +942,27 @@ function useFeed(next: DataFeed): void {
 async function useLive(venueId: string, category?: MarketCategory, transport = tauriTransport()): Promise<void> {
   const venue = VENUES.find((v) => v.id === venueId);
   if (!venue) return;
+  const pickIn = () => {
+    if (!category || !(feed instanceof LiveFeed) || feed.venue.id !== venue.id) return;
+    if (categoryOf(workspace.activeSpec) === category && feed.symbols.includes(workspace.activeSpec.symbol)) return;
+    const first = symbolsIn(venue, category)[0];
+    if (first) workspace.setSymbol(first.symbol);
+  };
+  if (!win.primary) {
+    // The primary window switches every window's source: ask it (keys are checked here first).
+    if (feed instanceof LiveFeed && feed.venue.id === venue.id) return pickIn();
+    if (venue.key && transport.needsKeys !== false) {
+      await loadDataKeys();
+      if (!hasDataKey(venue.key)) {
+        toast(`${venue.name} needs your API key: add it in Settings → Data sources, then pick ${venue.name} again.`, "error", 8000);
+        appSettings.open("data");
+        return;
+      }
+    }
+    pendingPick = pickIn;
+    requestSource({ op: "live", venue: venue.id, category });
+    return;
+  }
   // Sources on your own account: ask for the key first.
   if (venue.key && transport.needsKeys !== false) {
     await loadDataKeys();
@@ -805,12 +973,6 @@ async function useLive(venueId: string, category?: MarketCategory, transport = t
     }
   }
   rememberSource({ kind: "live", venue: venue.id, category, dir: loadSavedSource().dir });
-  const pickIn = () => {
-    if (!category || !(feed instanceof LiveFeed) || feed.venue.id !== venue.id) return;
-    if (categoryOf(workspace.activeSpec) === category && feed.symbols.includes(workspace.activeSpec.symbol)) return;
-    const first = symbolsIn(venue, category)[0];
-    if (first) workspace.setSymbol(first.symbol);
-  };
   if (feed instanceof LiveFeed && feed.venue.id === venue.id) return pickIn();
   // Its full symbol list first (saved one at once; the first time, from the venue).
   await loadVenueSymbols(venue, transport, () => refreshToolbar());
@@ -834,12 +996,19 @@ async function toggleRecording(on: boolean): Promise<void> {
 }
 
 function useSample(): void {
+  if (!win.primary) return requestSource({ op: "sample" });
   rememberSource({ kind: "sample", dir: loadSavedSource().dir });
   if (!(feed instanceof SampleFeed)) useFeed(new SampleFeed());
 }
 
 async function useReplay(dir?: string): Promise<void> {
   try {
+    if (!win.primary) {
+      // The folder is picked here; the primary window opens it (for every window).
+      const picked = dir ?? (await pickReplayFolder());
+      if (picked) requestSource({ op: "replay", dir: picked });
+      return;
+    }
     const res = await openReplayFolder(dir);
     if (!res) return;
     rememberSource({ kind: "replay", dir: res.dir });
@@ -861,64 +1030,188 @@ function seekReplay(cursor: number): void {
   if (wasPlaying) next.play();
 }
 
-const replayBar = isPopout ? null : new ReplayBar(document.getElementById("statusbar")!, () => state.tz, seekReplay, useSample);
-if (!isPopout) {
-  new DataSourceMenu(toolbar.badgeElement, { feed: () => feed, symbol: () => workspace.activeSpec.symbol, useSample, useReplay, useLive, openDataKeys: () => appSettings.open("data") });
-  const saved = loadSavedSource();
-  if (saved.kind === "replay" && inDesktopApp()) void useReplay(saved.dir);
-  if (saved.kind === "live" && saved.venue && inDesktopApp()) void useLive(saved.venue, saved.category);
-} else {
-  toolbar.badgeElement.addEventListener("click", () => toast("This window uses the main window's connection: change it there."));
-  // The main window changed data source: reconnect.
-  bridge!.addEventListener("message", (e: MessageEvent<{ t: string }>) => {
-    if (e.data?.t !== "feed") return;
-    void RemoteFeed.connect(bridge!).then((next) => {
-      const old = feed;
-      feed = next;
-      setSessionProfile(next.session ?? "cme");
-      workspace.setFeed(next);
-      old.dispose();
-      statusbar.setNote(noteFor(next));
-      refreshToolbar();
-    });
-  });
+// ---------------------------------------------------------------- one source for every window
+
+type SourceRequest = { op: "sample" } | { op: "replay"; dir: string } | { op: "live"; venue: string; category?: MarketCategory };
+
+/** Runs once this window follows the live source it asked for (picks the category's symbol). */
+let pendingPick: (() => void) | null = null;
+
+/** Asks the primary window to switch every window's data source. */
+function requestSource(req: SourceRequest): void {
+  win.post({ t: "src-request", req });
 }
 
-// Reopen tabs that were in their own windows last time.
-if (popouts) for (const t of state.tabs) if (t.popped) void popouts.open(t);
+// The primary window runs the other windows' requests.
+win.on("src-request", (m) => {
+  if (!win.primary) return;
+  const req = m.req as SourceRequest;
+  if (req.op === "sample") useSample();
+  else if (req.op === "replay") void useReplay(req.dir);
+  else if (req.op === "live") void useLive(req.venue, req.category);
+});
 
-// Refresh open/closed status once a minute (pop-outs of a live feed: every 2 s, they get no status events).
+/** The replay bar here drives the primary window's replay (in another window). */
+let remoteReplay: RemoteReplay | null = null;
+function attachReplayBar(f: DataFeed): void {
+  remoteReplay?.dispose();
+  remoteReplay = null;
+  if (f instanceof ReplayFeed) replayBar.attach(f);
+  else if (f instanceof RemoteFeed && f.replay) replayBar.attach((remoteReplay = new RemoteReplay(f, (c) => win.post({ t: "replay-cmd", cmd: c }))));
+  else replayBar.attach(null);
+}
+
+/** The replay the charts show, here or in the primary window. */
+const replayControl = (): ReplayControl | null => (feed instanceof ReplayFeed ? feed : remoteReplay);
+
+win.on("replay-cmd", (m) => {
+  const f = feed;
+  if (!win.primary || !(f instanceof ReplayFeed)) return;
+  const c = m.cmd as ReplayCmd;
+  if (c.op === "play") f.play();
+  else if (c.op === "pause") f.pause();
+  else if (c.op === "speed") f.setSpeed(c.arg);
+  else if (c.op === "seek") seekReplay(c.arg);
+  else if (c.op === "exit") useSample();
+});
+
+/**
+ * The primary window switched source (its feed host says so): follow it. Live sources come
+ * from the core in this window too; sample data and replays from the primary window.
+ */
+let followTimer: ReturnType<typeof setTimeout> | null = null;
+let following: Promise<void> = Promise.resolve();
+function followSource(): void {
+  if (win.primary) return;
+  if (followTimer) clearTimeout(followTimer);
+  followTimer = setTimeout(() => {
+    following = following.then(followOnce).catch((e) => console.error(e));
+  }, 200);
+}
+async function followOnce(): Promise<void> {
+  if (win.primary) return;
+  const saved = loadSavedSource();
+  if (saved.kind === "live" && saved.venue && inDesktopApp()) {
+    if (!(feed instanceof LiveFeed && feed.venue.id === saved.venue)) {
+      const live = await makeLiveFeed(saved.venue, saved.category, tauriTransport(), false).catch(() => null);
+      if (!live) return followRemote();
+      if (win.primary) return live.dispose();
+      useFeed(live);
+    }
+    pendingPick?.();
+    pendingPick = null;
+    return;
+  }
+  return followRemote();
+}
+async function followRemote(): Promise<void> {
+  try {
+    const next = await RemoteFeed.connect(bridge);
+    if (win.primary) return next.dispose();
+    useFeed(next);
+  } catch (e) {
+    console.error(e);
+  }
+}
+bridge.addEventListener("message", (e: MessageEvent<{ t: string }>) => {
+  if (e.data?.t === "feed") followSource();
+});
+
+const replayBar = new ReplayBar(
+  document.getElementById("statusbar")!,
+  () => state.tz,
+  (cursor) => (win.primary ? seekReplay(cursor) : remoteReplay?.seek(cursor)),
+  () => (win.primary ? useSample() : remoteReplay?.exit()),
+);
+attachReplayBar(feed);
+new DataSourceMenu(toolbar.badgeElement, { feed: () => feed, symbol: () => workspace.activeSpec.symbol, useSample, useReplay, useLive, openDataKeys: () => appSettings.open("data") });
+
+/** The primary window opens the saved source (sample data until it's ready). */
+async function openSavedSource(): Promise<void> {
+  const saved = loadSavedSource();
+  if (saved.kind === "replay" && saved.dir && inDesktopApp()) {
+    const pos = resumeReplayPos(saved.dir);
+    await useReplay(saved.dir);
+    // The primary window closed during a replay a moment ago: it goes on where it was.
+    const f = feed;
+    if (pos && f instanceof ReplayFeed) {
+      if (pos.cursor > f.start && pos.cursor < f.end) seekReplay(pos.cursor);
+      const g = feed as ReplayFeed;
+      g.setSpeed(pos.speed);
+      if (pos.playing) g.play();
+    }
+  } else if (saved.kind === "live" && saved.venue && inDesktopApp()) await useLive(saved.venue, saved.category);
+  else if (saved.kind === "sample" && !(feed instanceof SampleFeed)) useFeed(new SampleFeed());
+}
+
+/** Windows saved to open with this one: migrated pop-outs, an import's other windows. */
+function openPending(): void {
+  for (const o of migration?.others.splice(0) ?? []) void win.open(o.id, o.bounds);
+  let ids: string[] = [];
+  try {
+    ids = JSON.parse(localStorage.getItem(PENDING_OPEN_KEY) ?? "[]") as string[];
+    localStorage.removeItem(PENDING_OPEN_KEY);
+  } catch {
+    /* ignore */
+  }
+  for (const id of Array.isArray(ids) ? ids : []) if (typeof id === "string" && loadWindow(id)) void win.open(id);
+}
+
+if (win.primary && feedHost) {
+  void openSavedSource();
+  openPending();
+} else if (win.primary) {
+  // It became the primary window while starting (the one before it closed meanwhile).
+  setTimeout(() => void becomePrimary(), 0);
+}
+
+/**
+ * This window is the primary one now (the one before it closed): it opens the source itself
+ * (a replay goes on where it was), serves the others, and checks alerts.
+ */
+win.onPrimary(() => void becomePrimary());
+async function becomePrimary(): Promise<void> {
+  if (followTimer) clearTimeout(followTimer);
+  await following;
+  const saved = loadSavedSource();
+  const keepLive = feed instanceof LiveFeed && saved.kind === "live" && feed.venue.id === saved.venue;
+  if (!keepLive && !(feed instanceof SampleFeed && saved.kind === "sample")) useFeed(new SampleFeed());
+  feedHost = makeHost(feed);
+  feedHost.setFeed(feed);
+  alerts.start();
+  if (!keepLive) await openSavedSource();
+  openPending();
+}
+
+// Refresh open/closed status once a minute (another window's live feed: every 2 s, no status events come).
 setInterval(refreshToolbar, 60_000);
-if (isPopout) setInterval(() => feed instanceof RemoteFeed && feed.live && refreshToolbar(), 2000);
+setInterval(() => feed instanceof RemoteFeed && feed.live && refreshToolbar(), 2000);
 refreshToolbar();
 
 // Detect whether we're inside the desktop app or a plain browser.
 async function detectRuntime(): Promise<void> {
-  const suffix = isPopout ? " · pop-out window" : "";
   if (!inDesktopApp()) {
-    statusbar.setRuntime(`Browser preview${suffix}`);
+    statusbar.setRuntime("Browser preview");
     return;
   }
   try {
     const { invoke } = await import("@tauri-apps/api/core");
     const info = await invoke<{ version: string; feed: string }>("core_info");
-    statusbar.setRuntime(`Desktop v${currentVersion() ?? info.version}${suffix}`);
+    statusbar.setRuntime(`Desktop v${currentVersion() ?? info.version}`);
   } catch {
-    statusbar.setRuntime(`Desktop${suffix}`);
+    statusbar.setRuntime("Desktop");
   }
 }
 void detectRuntime();
 
 // ---------------------------------------------------------------- settings, shortcuts, palette
 
-// AI apps (MCP): tools run here, on what this window shows. Only the main window serves them.
+// AI apps (MCP): tools run on what a window shows (the core sends requests to the focused one).
 const mcp = new McpConnection({ workspace, source: () => (feed instanceof ReplayFeed || (feed instanceof RemoteFeed && feed.replay) ? "replay" : feed.isSample ? "sample" : "live"), feedSymbols: () => feed.symbols ?? null, alerts: () => alerts, tz: () => state.tz });
-if (!isPopout) void mcp.init();
+void mcp.init();
 
 // The AI panel: a chat beside the charts, on the user's own API key, using the same tools.
-const aiPanel = isPopout
-  ? null
-  : new AiPanel({
+const aiPanel = new AiPanel({
       runTool: (name, args, agent) => mcp.call(name, args, agent),
       context: () => {
         const ws = workspace;
@@ -931,51 +1224,44 @@ const aiPanel = isPopout
       },
       openSettings: () => appSettings.open("ai"),
     });
-if (aiPanel) {
-  document.getElementById("workarea")!.insertBefore(aiPanel.root, chartPanel.root);
-  chartPanel.button.after(aiPanel.button);
-}
+document.getElementById("workarea")!.insertBefore(aiPanel.root, chartPanel.root);
+chartPanel.button.after(aiPanel.button);
 
-// ---------------------------------------------------------------- alerts (main window only)
+// ---------------------------------------------------------------- alerts
 
-/** Checks the rules on live data. Pop-outs don't run one (it would fire twice). */
-const alerts = isPopout
-  ? null
-  : new AlertEngine({
-      hub: () => workspace.seriesHub,
-      feed: () => feed,
-      tz: () => state.tz,
-      drawing: (sym, id) => drawingStore.find(sym, id),
-      notify: (title, body) => {
-        if (!inDesktopApp()) return;
-        void import("@tauri-apps/api/core").then(({ invoke }) => invoke("alert_notify", { title, body })).catch(() => {});
-      },
-    });
+/**
+ * The rules, in every window. Only the primary window checks them (more would fire twice);
+ * it sends the others their statuses and what fired.
+ */
+const alerts = new AlertEngine({
+  hub: () => workspace.seriesHub,
+  feed: () => feed,
+  tz: () => state.tz,
+  drawing: (sym, id) => drawingStore.find(sym, id),
+  notify: (title, body) => {
+    if (!inDesktopApp()) return;
+    void import("@tauri-apps/api/core").then(({ invoke }) => invoke("alert_notify", { title, body })).catch(() => {});
+  },
+});
 
-const alertDialog = alerts
-  ? new AlertDialog({
-      engine: alerts,
-      chart: () => workspace.activeChart,
-      symbols: () => feed.symbols ?? null,
-      tz: () => state.tz,
-      onDelete: (r) => deletedToast(alerts, r),
-    })
-  : null;
+const alertDialog = new AlertDialog({
+  engine: alerts,
+  chart: () => workspace.activeChart,
+  symbols: () => feed.symbols ?? null,
+  tz: () => state.tz,
+  onDelete: (r) => deletedToast(alerts, r),
+});
 
-const alertPanel = alerts
-  ? new AlertPanel({
-      engine: alerts,
-      create: () => newAlert(),
-      edit: (r) => alertDialog?.open(r, false),
-      showSymbol: (sym) => {
-        if (workspace.activeSpec.symbol !== sym) workspace.setSymbol(sym);
-      },
-    })
-  : null;
-if (alertPanel) {
-  document.getElementById("workarea")!.insertBefore(alertPanel.root, chartPanel.root);
-  chartPanel.button.after(alertPanel.button);
-}
+const alertPanel = new AlertPanel({
+  engine: alerts,
+  create: () => newAlert(),
+  edit: (r) => alertDialog.open(r, false),
+  showSymbol: (sym) => {
+    if (workspace.activeSpec.symbol !== sym) workspace.setSymbol(sym);
+  },
+});
+document.getElementById("workarea")!.insertBefore(alertPanel.root, chartPanel.root);
+chartPanel.button.after(alertPanel.button);
 
 /** Rounds to the symbol's tick. */
 function toTick(price: number, symbol: string): number {
@@ -1011,13 +1297,13 @@ function drawingAlert(symbol: string, d: import("./drawings/types").Drawing): vo
   for (const c of workspace.charts) c.drawings.select(null);
   alertDialog.open(rule, true);
 }
-drawingUi.alert = alerts ? drawingAlert : undefined;
+drawingUi.alert = drawingAlert;
 drawingUi.canAlert = (d) => !!ALERT_DRAWINGS[d.tool];
 
 /** Alert lines and bells on every chart. */
+const ALERTS_KEY = "b3ar-charts:alerts";
 const alertVisualKeys = new WeakMap<object, string>();
 function refreshAlertVisuals(): void {
-  if (!alerts) return;
   for (const c of workspace.charts) {
     const sym = c.symbolSpec?.symbol;
     const lines: AlertLine[] = [];
@@ -1042,13 +1328,33 @@ function refreshAlertVisuals(): void {
   }
 }
 
-if (alerts) {
+// Changed in another window: the time zone, the alert rules.
+window.addEventListener("storage", (e) => {
+  if (e.key === TZ_KEY) {
+    const tz = loadTz();
+    if (tz !== state.tz) applyTz(tz);
+  } else if (e.key === ALERTS_KEY) alerts.reload();
+});
+
+const firedToast = (text: string) => toast(`🔔 ${text}`, "ok", 9000, { label: "Log", run: () => alertPanel.showLog() });
+{
   alerts.onChange(refreshAlertVisuals);
   alerts.onFire((rule, ev) => {
     if (rule.sound !== "none") playSound(rule.sound);
     const named = rule.name !== autoName(rule) && !ev.message.includes(rule.name);
-    toast(`🔔 ${named ? `${rule.name}: ` : ""}${ev.message}`, "ok", 9000, { label: "Log", run: () => alertPanel?.showLog() });
+    const text = `${named ? `${rule.name}: ` : ""}${ev.message}`;
+    firedToast(text);
+    win.post({ t: "alert-fired", text });
   });
+  // Fired in the primary window: the toast shows in every window (the sound plays once).
+  win.on("alert-fired", (m) => {
+    if (!alerts.checking) firedToast(String(m.text ?? ""));
+  });
+  // The statuses ("waiting for data", "armed") come from the window that checks.
+  setInterval(() => {
+    if (alerts.checking) win.post({ t: "alert-status", all: alerts.statusSnapshot() });
+  }, 2000);
+  win.on("alert-status", (m) => alerts.setStatuses((m.all ?? {}) as Parameters<typeof alerts.setStatuses>[0]));
   // Browsers only let sound play after a click or key press.
   const unlock = () => {
     unlockAudio();
@@ -1057,7 +1363,7 @@ if (alerts) {
   };
   window.addEventListener("pointerdown", unlock, true);
   window.addEventListener("keydown", unlock, true);
-  alerts.start();
+  if (win.primary) alerts.start();
   alertHooks.visuals = refreshAlertVisuals;
   alertHooks.feedChanged = () => alerts.resetData();
   refreshAlertVisuals();
@@ -1082,12 +1388,29 @@ const appSettings = new AppSettings({
       };
     },
   },
-  exportSettings: () => void exportSettings(saveNow),
+  exportSettings: () => void exportSettings(flushAll),
   importSettings: (file) =>
-    void importSettings(file, () => {
-      frozen = true;
-      for (const t of state.tabs) if (t.popped) popouts?.close(t.id);
-    }),
+    void importSettings(
+      file,
+      () => {
+        // The other windows close without saving: the import has the windows to open.
+        frozen = true;
+        win.post({ t: "win-close" });
+      },
+      (data) => adaptImport(data, win.id),
+    ),
+});
+
+/** Every window saves now (for an export). */
+async function flushAll(): Promise<void> {
+  win.post({ t: "win-flush" });
+  saveNow();
+  await new Promise((r) => setTimeout(r, 400));
+}
+win.on("win-flush", () => saveNow());
+win.on("win-close", () => {
+  frozen = true;
+  void win.close();
 });
 
 // Keys changed: an open keyed source reconnects in the core; reload its symbols and history here.
@@ -1097,6 +1420,15 @@ const massiveTiming = () => {
 };
 void loadDataKeys().then(massiveTiming);
 onDataKeysChange(massiveTiming);
+// Keys saved in one window: the others load them too.
+let keysFromPeer = false;
+onDataKeysChange(() => {
+  if (!keysFromPeer) win.post({ t: "data-keys" });
+});
+win.on("data-keys", () => {
+  keysFromPeer = true;
+  void reloadDataKeys().finally(() => (keysFromPeer = false));
+});
 onDataKeysChange(() => {
   if (!(feed instanceof LiveFeed) || !feed.venue.key) return;
   const live = feed;
@@ -1105,7 +1437,7 @@ onDataKeysChange(() => {
 });
 
 const whatsNew = new WhatsNew();
-if (!isPopout) setTimeout(() => whatsNew.checkOnStart(), 900);
+if (win.primary) setTimeout(() => whatsNew.checkOnStart(), 900);
 
 const shot = (all: boolean) => void copyShot(workspace.snapshotTargets(all), all && !workspace.maximized && workspace.charts.length > 1 ? workspace.rootElement : null);
 
@@ -1122,16 +1454,16 @@ const actions: Action[] = [
   { id: "data-window", label: "Data window (values at the crosshair)", group: "General", defaults: ["Alt+Shift+D"], run: () => chartPanel.toggle("data"), keywords: "values data panel" },
   { id: "chart-settings", label: "Chart settings…", group: "Charts", defaults: [], run: () => chartSettings.open(), keywords: "grid watermark countdown bid ask session rth eth" },
   { id: "templates", label: "Chart templates…", group: "Charts", defaults: [], run: () => templatesMenu.open(), keywords: "template save apply setup" },
-  { id: "chartscript", label: "Chartscript editor (write your own indicators)", group: "Charts", defaults: ["Alt+E"], run: () => chartscriptEditor?.toggle(), keywords: "code script pine custom indicator editor program" },
+  { id: "chartscript", label: "Chartscript editor (write your own indicators)", group: "Charts", defaults: ["Alt+E"], run: () => chartscriptEditor.toggle(), keywords: "code script pine custom indicator editor program" },
   { id: "edit-layout", label: "Edit layout (move charts, copy indicators)", group: "Charts", defaults: ["Ctrl+Shift+E"], run: () => layoutEditor?.toggle(), keywords: "rearrange swap move copy indicators charts arrange" },
-  { id: "ai-panel", label: "AI panel (chat with Claude, Gemini or ChatGPT)", group: "General", defaults: ["Alt+I"], run: () => aiPanel?.toggle(), keywords: "ai assistant chat claude gemini chatgpt gpt agent", enabled: () => !!aiPanel },
-  { id: "alert-add", label: "Add alert…", group: "General", defaults: ["Alt+A"], run: () => newAlert(), keywords: "alert alarm notify notification price bell", enabled: () => !!alerts },
-  { id: "alerts-panel", label: "Alerts panel (list and log)", group: "General", defaults: ["Alt+Shift+A"], run: () => alertPanel?.toggle(), keywords: "alerts alarm log history bell", enabled: () => !!alerts },
+  { id: "ai-panel", label: "AI panel (chat with Claude, Gemini or ChatGPT)", group: "General", defaults: ["Alt+I"], run: () => aiPanel.toggle(), keywords: "ai assistant chat claude gemini chatgpt gpt agent" },
+  { id: "alert-add", label: "Add alert…", group: "General", defaults: ["Alt+A"], run: () => newAlert(), keywords: "alert alarm notify notification price bell" },
+  { id: "alerts-panel", label: "Alerts panel (list and log)", group: "General", defaults: ["Alt+Shift+A"], run: () => alertPanel.toggle(), keywords: "alerts alarm log history bell" },
   { id: "ai-connections", label: "AI apps (MCP connections)…", group: "General", defaults: [], run: () => appSettings.open("ai"), keywords: "claude codex gemini cursor mcp agent assistant ai connect" },
   { id: "example-layouts", label: "Add example layout", group: "General", defaults: [], run: addExampleLayouts, keywords: "starter template sample demo tour tabs order flow footprint" },
   { id: "whats-new", label: "What's new (release notes)", group: "General", defaults: [], run: () => whatsNew.open(), keywords: "changelog release notes update version" },
   { id: "debug", label: "Debug overlay (FPS, indicator cost)", group: "General", defaults: ["Ctrl+Shift+D"], run: () => debugState.toggle(), keywords: "performance fps" },
-  { id: "export", label: "Export settings…", group: "General", defaults: [], run: () => void exportSettings(saveNow), keywords: "backup save" },
+  { id: "export", label: "Export settings…", group: "General", defaults: [], run: () => void exportSettings(flushAll), keywords: "backup save" },
   { id: "import", label: "Import settings…", group: "General", defaults: [], run: () => appSettings.open("backup"), keywords: "backup restore load" },
   { id: "maximize", label: "Maximize / restore the active chart", group: "Charts", defaults: ["Alt+Enter"], run: () => {
       workspace.toggleMaximize();
@@ -1143,25 +1475,30 @@ const actions: Action[] = [
   { id: "next-chart", label: "Next chart", group: "Charts", defaults: ["Ctrl+]"], run: () => workspace.cycleActive(1) },
   { id: "prev-chart", label: "Previous chart", group: "Charts", defaults: ["Ctrl+["], run: () => workspace.cycleActive(-1) },
 ];
-if (!isPopout) {
+{
   actions.push(
+    { id: "window-new", label: "New window", group: "Windows", defaults: ["Ctrl+Shift+N"], run: () => void newWindow(), keywords: "monitor window open screen" },
+    { id: "window-reopen", label: "Reopen closed window", group: "Windows", defaults: ["Ctrl+Shift+T"], run: () => void reopenClosed(), enabled: () => closedWindows().length > 0, keywords: "restore undo close window" },
+    { id: "window-close", label: "Close window", group: "Windows", defaults: ["Ctrl+Shift+W"], run: () => void win.close(), keywords: "window" },
+    { id: "windows-clear", label: "Clear closed windows", group: "Windows", defaults: [], run: clearClosed, enabled: () => closedWindows().length > 0, keywords: "forget closed windows" },
+    { id: "quit", label: "Quit FutureCharts", group: "Windows", defaults: ["Ctrl+Q"], run: () => void win.quit(), enabled: () => inTauri(), keywords: "exit close app" },
     { id: "tab-new", label: "New layout tab", group: "Layout tabs", defaults: ["Ctrl+T"], run: () => newTab() },
     { id: "tab-next", label: "Next layout tab", group: "Layout tabs", defaults: ["Ctrl+PageDown"], run: () => cycleTab(1) },
     { id: "tab-prev", label: "Previous layout tab", group: "Layout tabs", defaults: ["Ctrl+PageUp"], run: () => cycleTab(-1) },
-    { id: "tab-rename", label: "Rename layout tab", group: "Layout tabs", defaults: ["F2"], run: () => tabBar?.rename(state.activeTab) },
+    { id: "tab-rename", label: "Rename layout tab", group: "Layout tabs", defaults: ["F2"], run: () => tabBar.rename(state.activeTab) },
     { id: "tab-duplicate", label: "Duplicate layout tab", group: "Layout tabs", defaults: [], run: () => duplicateTab(state.activeTab) },
-    { id: "tab-popout", label: "Pop out layout tab to a new window", group: "Layout tabs", defaults: [], run: () => void popOut(state.activeTab), keywords: "monitor window detach" },
+    { id: "tab-window", label: "Move layout tab to a new window", group: "Layout tabs", defaults: [], run: () => void moveTabToWindow(state.activeTab, null), enabled: () => state.tabs.length > 1, keywords: "monitor window detach pop out" },
     { id: "tab-close", label: "Close layout tab", group: "Layout tabs", defaults: [], run: () => closeTab(state.activeTab), enabled: () => state.tabs.length > 1 },
     {
       id: "replay-play",
       label: "Replay: play / pause",
       group: "Replay",
       defaults: ["Space"],
-      enabled: () => feed instanceof ReplayFeed,
+      enabled: () => !!replayControl(),
       run: () => {
-        const f = feed as ReplayFeed;
-        if (f.playing) f.pause();
-        else f.play();
+        const f = replayControl();
+        if (f?.playing) f.pause();
+        else f?.play();
       },
     },
   );
@@ -1171,7 +1508,7 @@ keymap.register(...actions);
 keymap.onChange(refreshIconTitles);
 
 function cycleTab(d: number): void {
-  const list = state.tabs.filter((t) => !t.popped);
+  const list = state.tabs;
   if (list.length < 2) return;
   const i = list.findIndex((t) => t.id === state.activeTab);
   switchTab(list[(i + d + list.length) % list.length].id);
@@ -1205,8 +1542,14 @@ function commands(): Command[] {
         refreshToolbar();
       } });
   }
-  if (!isPopout) {
-    for (const t of state.tabs) out.push({ id: `tab:${t.id}`, label: `Go to layout tab: ${t.name}`, hint: t.popped ? "Own window" : "Layout tabs", keywords: "tab layout switch", run: () => switchTab(t.id) });
+  {
+    for (const t of state.tabs) out.push({ id: `tab:${t.id}`, label: `Go to layout tab: ${t.name}`, hint: "Layout tabs", keywords: "tab layout switch", run: () => switchTab(t.id) });
+    for (const p of win.peers()) {
+      out.push({ id: `win:${p.id}`, label: `Go to window: ${p.title || "Untitled window"}`, hint: "Windows", keywords: "window switch focus monitor", run: () => void win.focus(p.id) });
+      for (const t of p.tabs) if (t.name !== p.title) out.push({ id: `win:${p.id}:${t.id}`, label: `Go to window: ${p.title} · ${t.name}`, hint: "Windows", keywords: "window tab switch", run: () => void win.focus(p.id) });
+      out.push({ id: `move:${p.id}`, label: `Move layout tab to window: ${p.title || "Untitled window"}`, hint: "Layout tabs", keywords: "move tab window", run: () => void moveTabToWindow(state.activeTab, p.id) });
+    }
+    for (const c of closedWindows()) out.push({ id: `reopen:${c.id}`, label: `Reopen closed window: ${windowName(c)}`, hint: `${c.tabs.length} tab${c.tabs.length === 1 ? "" : "s"} · ${ago(c.closedAt)}`, keywords: "reopen restore closed window", run: () => void reopenClosed(c.id) });
     out.push({ id: "src:sample", label: "Connection: Offline (sample data)", hint: "Futures", keywords: "data source feed disconnect sample", run: () => useSample() });
     if (inDesktopApp()) out.push({ id: "src:replay", label: "Connection: Offline (replay Databento files…)", hint: "Futures", keywords: "data source feed databento mbo replay", run: () => void useReplay() });
     if (inDesktopApp()) {
@@ -1241,7 +1584,7 @@ const palette = new CommandPalette(commands);
     return ambient;
   },
   get chartscript() {
-    return chartscriptEditor?.debug;
+    return chartscriptEditor.debug;
   },
   get orderFlow() {
     return ofPanel;
@@ -1261,10 +1604,12 @@ const palette = new CommandPalette(commands);
   palette,
   appSettings,
   state,
-  isPopout,
+  win,
   switchTab,
   newTab,
-  popOut,
+  newWindow,
+  moveTabToWindow,
+  reopenClosed,
   setAppearance,
   appearance,
   saveNow,
@@ -1285,5 +1630,5 @@ const palette = new CommandPalette(commands);
   },
 };
 
-// Startup is done: the desktop app shows this window and closes the splash screen.
-if (!isPopout && inDesktopApp()) void import("@tauri-apps/api/core").then(({ invoke }) => invoke("app_ready")).catch(() => {});
+// Startup is done: the desktop app shows this window (the first one: and closes the splash screen).
+if (inDesktopApp()) void import("@tauri-apps/api/core").then(({ invoke }) => invoke("app_ready")).catch(() => {});

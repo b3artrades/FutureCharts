@@ -7,7 +7,13 @@ import type { ToolResult } from "../mcp/tools";
 import { MAX_OUTPUT, SMALL_OUTPUT, buildRequest, providerInfo, replyReader, type AssistantMsg, type Attachment, type Msg, type Part, type ProviderId, type ToolMsg } from "./providers";
 import type { Transport } from "./transport";
 
-const KEY = "b3ar-charts:ai-chat";
+const BASE_KEY = "b3ar-charts:ai-chat";
+let KEY = BASE_KEY;
+
+/** Each chart window keeps its own chat (the first window keeps the one from before windows). */
+export function setChatWindow(id: string): void {
+  KEY = id === "main" ? BASE_KEY : `${BASE_KEY}:${id}`;
+}
 /** Model calls per message before it stops (each tool round is one). */
 const MAX_STEPS = 30;
 /** Stored tool output is cut to this (the model saw it whole at the time). */

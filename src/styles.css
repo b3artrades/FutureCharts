@@ -1753,11 +1753,9 @@ kbd {
   border-bottom-color: var(--accent);
   background: var(--bg);
 }
-.ltab.popped {
-  font-style: italic;
-}
-.ltab-pop {
-  color: var(--accent);
+.link-item small {
+  color: var(--muted);
+  margin-left: 6px;
 }
 .ltab-name {
   overflow: hidden;
@@ -1805,13 +1803,6 @@ kbd {
 .ltab-add:hover {
   color: var(--text);
   background: var(--hover);
-}
-.popout-error {
-  margin: 15vh auto;
-  max-width: 460px;
-  text-align: center;
-  color: var(--muted);
-  line-height: 1.6;
 }
 
 /* Command palette */

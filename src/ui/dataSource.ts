@@ -105,14 +105,21 @@ class ProgressDialog {
 }
 
 /** Asks for a folder (desktop app), indexes it and returns the parsed days. */
+/** Asks for a folder of MBO files (null when cancelled). */
+export async function pickReplayFolder(): Promise<string | null> {
+  if (!inDesktopApp()) throw new Error("Replay needs the desktop app (it reads files on your computer).");
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const picked = await open({ directory: true, title: "Folder with your Databento MBO files (.dbn.zst)" });
+  return !picked || Array.isArray(picked) ? null : picked;
+}
+
 export async function openReplayFolder(dir?: string): Promise<{ dir: string; days: ReplayDay[] } | null> {
   if (!inDesktopApp()) throw new Error("Replay needs the desktop app (it reads files on your computer).");
   const { invoke } = await import("@tauri-apps/api/core");
   const { listen } = await import("@tauri-apps/api/event");
   if (!dir) {
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const picked = await open({ directory: true, title: "Folder with your Databento MBO files (.dbn.zst)" });
-    if (!picked || Array.isArray(picked)) return null;
+    const picked = await pickReplayFolder();
+    if (!picked) return null;
     dir = picked;
   }
   const dlg = new ProgressDialog();
@@ -167,8 +174,12 @@ interface SourceOption {
   run?: () => void;
 }
 
-/** Depth a venue streams; Databento's follows the order book picked in Settings. */
+/** A replay here, or the primary window's replay seen from another window. */
+const isReplay = (f: DataFeed) => f instanceof ReplayFeed || (f as { replay?: unknown }).replay === true;
+
+/** Depth a venue streams; Databento's, Rithmic's and Ironbeam's follow the order book picked in Settings. */
 function depthOf(v: VenueInfo): string {
+  if (v.id === "rithmic" || v.id === "ironbeam") return dataSetting(v.id, "depth") === "l1" ? "L1" : "L2";
   if (v.id !== "databento") return v.depth;
   const d = dataSetting("databento", "depth");
   return d === "mbp-10" ? "L2" : d === "mbp-1" ? "L1" : "L3";
@@ -237,7 +248,7 @@ export class DataSourceMenu {
     const head = h("div", "ds-details-head");
     const live = cur instanceof LiveFeed ? cur : null;
     const st = cur.state(cur.symbols?.[0] ?? "");
-    head.append(h("span", `dot ${live ? st : "closed"}`), h("span", "", live ? venueLabel(live.venue) : cur instanceof ReplayFeed ? "Replay" : "Sample data"));
+    head.append(h("span", `dot ${live ? st : "closed"}`), h("span", "", live ? venueLabel(live.venue) : isReplay(cur) ? "Replay" : "Sample data"));
     box.append(head);
     if (live) {
       const states: Record<string, string> = { live: "Connected", loading: "Connecting…", error: "Reconnecting…", closed: "Disconnected" };
@@ -249,7 +260,7 @@ export class DataSourceMenu {
       btn.title = "Close the connection and go offline (sample data)";
       btn.addEventListener("click", () => (this.hide(), this.host.useSample()));
       box.append(btn);
-    } else if (cur instanceof ReplayFeed) {
+    } else if (isReplay(cur)) {
       line("ds-details-line", "Offline · replaying recorded CME data");
       line("ds-details-note", cur.name.replace(/^Replay: /, ""));
     } else {
@@ -281,11 +292,10 @@ export class DataSourceMenu {
       });
     }
     if (cat === "Futures") {
-      out.push({ label: "Sample data (Offline)", note: "L3 · Synthetic CME futures", title: "Synthetic CME prices for development, not real market data", active: !(cur instanceof LiveFeed) && !(cur instanceof ReplayFeed), run: () => this.host.useSample() });
+      out.push({ label: "Sample data (Offline)", note: "L3 · Synthetic CME futures", title: "Synthetic CME prices for development, not real market data", active: !(cur instanceof LiveFeed) && !(isReplay(cur)), run: () => this.host.useSample() });
       const saved = loadSavedSource();
-      if (saved.dir) out.push({ label: "Replay: last folder (Offline)", note: "L3 · CME futures from your files", title: saved.dir, active: cur instanceof ReplayFeed, disabled: !desk, run: () => void this.host.useReplay(saved.dir) });
+      if (saved.dir) out.push({ label: "Replay: last folder (Offline)", note: "L3 · CME futures from your files", title: saved.dir, active: isReplay(cur), disabled: !desk, run: () => void this.host.useReplay(saved.dir) });
       out.push({ label: "Replay Databento files… (Offline)", note: desk ? "L3 · CME futures from your files" : "Desktop app only", title: "Pick a folder of Databento MBO .dbn.zst files", active: false, disabled: !desk, run: () => void this.host.useReplay() });
-      out.push({ label: "Rithmic", note: "L2 · CME futures through your broker", title: "Planned: live CME through your broker's Rithmic login", active: false, planned: true });
     }
     return out;
   }
@@ -386,6 +396,20 @@ function toLocalInput(t: number, tz: string): string {
   return `${g("year")}-${g("month")}-${g("day")}T${g("hour")}:${g("minute")}`;
 }
 
+/** What the replay bar drives: the replay itself (primary window) or the primary's, from another window. */
+export interface ReplayControl {
+  readonly start: number;
+  readonly end: number;
+  readonly cursor: number;
+  readonly playing: boolean;
+  readonly speed: number;
+  readonly atEnd: boolean;
+  play(): void;
+  pause(): void;
+  setSpeed(x: number): void;
+  onCursor(cb: () => void): () => void;
+}
+
 export class ReplayBar {
   private readonly root = h("div", "replaybar hidden");
   private readonly playBtn = h("button", "rb-btn rb-play", "▶");
@@ -393,7 +417,7 @@ export class ReplayBar {
   private readonly slider = h("input", "rb-slider");
   private readonly timeLbl = h("span", "rb-time");
   private readonly dateIn = h("input", "rb-date");
-  private feed: ReplayFeed | null = null;
+  private feed: ReplayControl | null = null;
   private unsub: (() => void) | null = null;
   private dragging = false;
 
@@ -465,10 +489,10 @@ export class ReplayBar {
     else f.play();
   }
 
-  attach(feed: DataFeed | null): void {
+  attach(ctl: ReplayControl | null): void {
     this.unsub?.();
     this.unsub = null;
-    this.feed = feed instanceof ReplayFeed ? feed : null;
+    this.feed = ctl;
     this.root.classList.toggle("hidden", !this.feed);
     if (!this.feed) return;
     this.speedSel.value = String(this.feed.speed);

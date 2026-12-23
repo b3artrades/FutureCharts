@@ -1,0 +1,22 @@
+[package]
+name = "rithmic"
+version = "0.1.0"
+edition = "2021"
+description = "Async client for Rithmic's R|Protocol API: market data from the ticker and history plants"
+publish = false
+# Not a native library: `links` lets this crate tell the app's build script whether the
+# Rithmic protos were found (DEP_RITHMIC_PROTO_AVAILABLE), so both agree on Rithmic support.
+links = "rithmic_proto"
+
+[dependencies]
+prost = "0.14"
+tokio = { version = "1", features = ["macros", "rt", "net", "time", "sync"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+
+[build-dependencies]
+prost-build = "0.14"
+protox = "0.10"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }

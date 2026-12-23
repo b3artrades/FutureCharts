@@ -1,11 +1,11 @@
 /**
  * Settings → Data sources: your own keys for data providers that need an account
- * (Alpaca, Massive, Databento). Keys are stored by the core in the app's data folder
+ * (Alpaca, Massive, Databento, Rithmic, Ironbeam). Keys are stored by the core in the app's data folder
  * and never come back to the window in full: it sees masked versions.
  */
 const inDesktopApp = () => "__TAURI_INTERNALS__" in window;
 
-export type DataProvider = "alpaca" | "massive" | "databento";
+export type DataProvider = "alpaca" | "massive" | "databento" | "rithmic" | "ironbeam";
 /** Provider → field → value (secrets masked). */
 export type MaskedKeys = Partial<Record<DataProvider, Record<string, string>>>;
 
@@ -83,6 +83,54 @@ export const PROVIDERS: ProviderInfo[] = [
     required: ["key"],
     hint: "CME futures (NQ, ES, CL, GC…) with the order book. Get a key at databento.com → Portal → API keys. Live data needs a plan that includes CME live data; if yours doesn't include the order book depth you pick, choose a smaller one.",
   },
+  {
+    id: "rithmic",
+    name: "Rithmic",
+    fields: [
+      { id: "user", label: "User" },
+      { id: "password", label: "Password", secret: true },
+      { id: "system", label: "System (e.g. Rithmic Paper Trading, Rithmic 01, your prop firm's)" },
+      { id: "gateway", label: "Gateway URL (empty: the test gateway for Rithmic Test, else wss://rprotocol.rithmic.com:443)" },
+      { id: "app", label: "App name (empty: FutureCharts)" },
+      {
+        id: "depth",
+        label: "Order book",
+        options: [
+          ["l2", "Price levels (L2)"],
+          ["l1", "Best bid and ask only (L1)"],
+        ],
+      },
+    ],
+    required: ["user", "password", "system"],
+    hint: "CME futures through the Rithmic login your broker or prop firm gave you (the one R|Trader Pro uses), with CME market data on the account. Rithmic allows one login per user at a time: running R|Trader Pro or another Rithmic app with the same user logs this one out. Rithmic may require apps to be approved (the app name); ask your broker if the login is refused.",
+  },
+  {
+    id: "ironbeam",
+    name: "Ironbeam",
+    fields: [
+      { id: "user", label: "Username (your Ironbeam account number)" },
+      { id: "apikey", label: "API key", secret: true },
+      { id: "password", label: "Password (Enterprise API keys only; leave empty otherwise)", secret: true },
+      {
+        id: "env",
+        label: "Account",
+        options: [
+          ["live", "Live (live.ironbeamapi.com)"],
+          ["demo", "Demo (demo.ironbeamapi.com)"],
+        ],
+      },
+      {
+        id: "depth",
+        label: "Order book",
+        options: [
+          ["l2", "Price levels (L2)"],
+          ["l1", "Best bid and ask only (L1)"],
+        ],
+      },
+    ],
+    required: ["user", "apikey"],
+    hint: "CME futures (NQ, ES, CL, GC…) through your Ironbeam account and API key (Ironbeam → API access), with CME market data on the account. Pick Demo for a demo account's login. Charts load about 5000 bars back: Ironbeam serves no older candles. Up to 10 symbols stream at a time.",
+  },
 ];
 
 let cache: MaskedKeys = {};
@@ -114,6 +162,12 @@ export function hasDataKey(p: DataProvider): boolean {
 /** A saved setting (non-secret fields only are readable). */
 export function dataSetting(p: DataProvider, field: string): string {
   return cache[p]?.[field] ?? "";
+}
+
+/** Another window saved keys: load them again and tell this window's listeners. */
+export async function reloadDataKeys(): Promise<void> {
+  await loadDataKeys();
+  for (const fn of listeners) fn();
 }
 
 export function onDataKeysChange(fn: () => void): () => void {

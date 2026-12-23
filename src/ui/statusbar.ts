@@ -28,7 +28,7 @@ export class StatusBar {
       o.textContent = tzLabel(z);
       this.tzSelect.append(o);
     }
-    this.tzSelect.value = tz;
+    this.showTz(tz);
     this.tzSelect.addEventListener("change", () => {
       onTz(this.tzSelect.value);
       this.tick();
@@ -40,8 +40,19 @@ export class StatusBar {
 
   /** Shows another time zone (changed from another window). */
   setTz(tz: string): void {
-    this.tzSelect.value = tz;
+    this.showTz(tz);
     this.tick();
+  }
+
+  /** Selects `tz`, adding it to the list if it isn't one of the usual zones. */
+  private showTz(tz: string): void {
+    if (![...this.tzSelect.options].some((o) => o.value === tz)) {
+      const o = document.createElement("option");
+      o.value = tz;
+      o.textContent = tzLabel(tz);
+      this.tzSelect.append(o);
+    }
+    this.tzSelect.value = tz;
   }
 
   setNote(text: string): void {

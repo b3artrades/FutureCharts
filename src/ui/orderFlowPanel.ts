@@ -227,7 +227,7 @@ export class OrderFlowPanel {
       this.trades = null;
     }
     if (this.feed !== feed) return;
-    this.note.textContent = !this.trades ? "This data source has no trades." : !this.depth ? "The DOM needs order book data: a live crypto source or a Databento replay." : "";
+    this.note.textContent = !this.trades ? "This data source has no trades." : !this.depth ? "The DOM needs order book data: a live crypto source, live CME futures (Databento, Rithmic or Ironbeam), or a Databento replay." : "";
     if (this.trades && feed.subscribeTrades) this.unsub = feed.subscribeTrades(spec.symbol, () => this.schedule());
     this.obi.reset(`${spec.symbol}|${feed.name}`);
     if (!this.depth) this.obi.hide();

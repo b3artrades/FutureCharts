@@ -204,6 +204,8 @@ export class SampleFeed implements DataFeed {
   }
 
   subscribe(symbol: string, tf: Timeframe, onUpdate: (u: BarUpdate) => void): () => void {
+    // A symbol without sample data never updates (`getBars` already reported it).
+    if (!this.has(symbol)) return () => {};
     const sd = this.symbolData(symbol);
     let set = sd.subs.get(tf.id);
     if (!set) sd.subs.set(tf.id, (set = new Set()));
@@ -212,16 +214,13 @@ export class SampleFeed implements DataFeed {
   }
 
   async getTrades(symbol: string): Promise<SymbolTrades> {
-    const spec = findSymbol(symbol);
-    if (!spec) throw new Error(`Unknown symbol ${symbol}`);
-    const sim = this.sim(spec.underlying);
+    const sim = this.sim(this.underlyingOf(symbol));
     return { tape: sim.tape, sizeScale: VOLUME_SCALE[symbol] ?? 1 };
   }
 
   subscribeTrades(symbol: string, onTrades: () => void): () => void {
-    const spec = findSymbol(symbol);
-    if (!spec) throw new Error(`Unknown symbol ${symbol}`);
-    const subs = this.sim(spec.underlying).tradeSubs;
+    if (!this.has(symbol)) return () => {};
+    const subs = this.sim(this.underlyingOf(symbol)).tradeSubs;
     subs.add(onTrades);
     return () => subs.delete(onTrades);
   }
@@ -237,10 +236,22 @@ export class SampleFeed implements DataFeed {
 
   // ---------------------------------------------------------------- internals
 
+  /** True when the sample data simulates this symbol (CME equity index futures only). */
+  private has(symbol: string): boolean {
+    return this.symbols.includes(symbol);
+  }
+
+  /**
+   * The simulated underlying of a symbol. Other symbols (a layout saved on a live
+   * source, such as BTC-USD) get an error that says what the sample data has.
+   */
+  private underlyingOf(symbol: string): string {
+    if (!this.has(symbol)) throw new Error(`Sample data has ${this.symbols.join(", ")} only. Pick one of those, or connect a live source for ${symbol}.`);
+    return findSymbol(symbol)!.underlying;
+  }
+
   private symbolData(symbol: string): SymbolData {
-    const spec = findSymbol(symbol);
-    if (!spec) throw new Error(`Unknown symbol ${symbol}`);
-    const sim = this.sim(spec.underlying);
+    const sim = this.sim(this.underlyingOf(symbol));
     return sim.symbols.find((s) => s.spec.symbol === symbol)!;
   }
 

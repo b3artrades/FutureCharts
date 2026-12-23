@@ -189,6 +189,13 @@ pub struct Trade {
     pub id: u64,
 }
 
+/// Where a connection numbers its live trades from, for venues without increasing trade ids:
+/// the clock in nanoseconds, so a later connection's numbers are always higher (the hub drops a
+/// live trade whose id isn't above the last one it kept).
+pub fn live_id_seed() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BookSide {
     Bid,

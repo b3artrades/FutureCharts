@@ -4,3 +4,7 @@ dist-preview/
 src-tauri/target/
 src-tauri/gen/
 .DS_Store
+
+# Rithmic R|Protocol SDK protos: licensed by Rithmic, not for redistribution.
+# Copy them from the SDK (proto/) or set RITHMIC_PROTO_DIR. See src-tauri/crates/rithmic/README.md.
+src-tauri/crates/rithmic/proto/
